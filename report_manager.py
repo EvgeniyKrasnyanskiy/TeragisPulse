@@ -1,3 +1,4 @@
+import html
 import logging
 import threading
 from datetime import datetime, date
@@ -16,26 +17,26 @@ class ReportManager:
         self.STATUS_PLANNED_ID = status_ids.get('PLANNED', 1)
         self._report_lock = threading.Lock()
         self._is_generating = False
+        self._last_triggered_slot: Optional[str] = None
 
     def schedule_reports(self) -> None:
-        """Проверяет время каждую минуту и запускает отчет в ключевые точки."""
+        """Проверяет время каждые 20 секунд и запускает отчет в ключевые точки без дублей и пропусков."""
         try:
             now = datetime.now()
             current_time = now.strftime("%H:%M")
-            
+            slot_key = now.strftime("%Y-%m-%d %H:%M")
+
             # Список контрольных точек
-            report_times = ["11:59", "14:59", "17:59", "20:59", "23:59"]
-            
-            if current_time in report_times:
+            report_times = ("11:59", "14:59", "17:59", "20:59", "23:59")
+
+            if current_time in report_times and slot_key != self._last_triggered_slot:
+                self._last_triggered_slot = slot_key
                 self._trigger_async_daily_reports()
-                # Чтобы не запустилось несколько раз в течение одной минуты
-                self.after(61000, self.schedule_reports)
-            else:
-                # Проверяем снова через 30 секунд
-                self.after(30000, self.schedule_reports)
+
+            self.after(20000, self.schedule_reports)
         except Exception as e:
             logger.error(f"[ReportManager] Ошибка в планировщике: {e}")
-            self.after(60000, self.schedule_reports)
+            self.after(30000, self.schedule_reports)
 
     def _trigger_async_daily_reports(self) -> None:
         """Запускает генерацию отчетов в фоновом потоке без блокировки GUI."""
@@ -45,14 +46,12 @@ class ReportManager:
 
     def generate_daily_reports(self) -> None:
         """Генерация отчетов по новым пациентам (первый день в курсе)."""
-        if not self._report_lock.acquire(blocking=False):
-            return
-        self._is_generating = True
-        try:
-            self._generate_daily_reports_impl()
-        finally:
-            self._is_generating = False
-            self._report_lock.release()
+        with self._report_lock:
+            self._is_generating = True
+            try:
+                self._generate_daily_reports_impl()
+            finally:
+                self._is_generating = False
 
     def _generate_daily_reports_impl(self) -> None:
         """Внутренняя реализация генерации ежедневных отчетов."""
@@ -101,10 +100,17 @@ class ReportManager:
                 if isinstance(h_data, list):
                     has_history = {int(r[0]): True for r in h_data}
 
+            seen_pairs = set()
             for row in data:
-                series_name = str(row[2]).strip()
-                raw_surname = str(row[0]).strip()
-                raw_forename = str(row[1]).strip() if row[1] else ""
+                pid = int(row[5])
+                sid = int(row[6])
+                if (pid, sid) in seen_pairs:
+                    continue
+                seen_pairs.add((pid, sid))
+
+                series_name = str(row[2] or "").strip()
+                raw_surname = str(row[0] or "").strip()
+                raw_forename = str(row[1] or "").strip()
                 
                 name_parts = raw_forename.split()
                 i = f"{name_parts[0][0].upper()}." if len(name_parts) > 0 else ""
@@ -115,7 +121,7 @@ class ReportManager:
                 patient_info = {
                     "patient_name": patient_name,
                     "comment": str(row[4]) if row[4] else "",
-                    "is_repeat_plan": has_history.get(int(row[5]), False)
+                    "is_repeat_plan": has_history.get(pid, False)
                 }
                 
                 if series_name.startswith("2"):
@@ -185,18 +191,23 @@ class ReportManager:
                         has_real_history[int(r[0])] = True
 
             new_patients: List[Dict[str, Any]] = []
+            seen_pairs = set()
             for row in data:
                 sid = int(row[7])
+                pid = int(row[5])
+                if (pid, sid) in seen_pairs:
+                    continue
                 if first_date_by_series.get(sid) == today_date:
-                    pid = int(row[5])
-                    surname = str(row[0]) if row[0] else ""
-                    forename = str(row[1]) if row[1] else ""
-                    # Форматируем ФИО: Фамилия И.О.
+                    seen_pairs.add((pid, sid))
+                    surname = str(row[0] or "").strip()
+                    forename = str(row[1] or "").strip()
+                    # Форматируем ФИО: ФАМИЛИЯ И.О.
                     name_parts = forename.split()
-                    initials = "".join([f" {p[0].upper()}." for p in name_parts if p])
+                    i = f"{name_parts[0][0].upper()}." if len(name_parts) > 0 else ""
+                    o = f"{name_parts[1][0].upper()}." if len(name_parts) > 1 else ""
                     
                     new_patients.append({
-                        "patient_name": f"{surname}{initials}".strip(),
+                        "patient_name": f"{surname} {i}{o}".strip().upper(),
                         "comment": str(row[4]) if row[4] else "",
                         "is_repeat_plan": has_real_history.get(pid, False),
                     })
@@ -222,13 +233,15 @@ class ReportManager:
             lines = ["📊 <b>Отчет по новым пациентам (сегодня):</b>\n"]
             for i, p in enumerate(patients, 1):
                 repeat_icon = "② " if p.get('is_repeat_plan') else ""
-                comment = f" - <i>{p['comment']}</i>" if p.get('comment') else ""
-                lines.append(f"{i}. {repeat_icon}{p['patient_name']}{comment}")
+                safe_name = html.escape(str(p.get('patient_name', '')))
+                raw_comment = str(p.get('comment') or '')
+                comment = f" - <i>{html.escape(raw_comment)}</i>" if raw_comment else ""
+                lines.append(f"{i}. {repeat_icon}{safe_name}{comment}")
 
             lines.append("\n✅ <i>Файлы отчетов также обновлены.</i>")
             return "\n".join(lines)
             
         except Exception as e:
             logger.error(f"[ReportManager] Ошибка отчета для бота: {e}")
-            return f"❌ Ошибка генерации отчета: {e}"
+            return f"❌ Ошибка генерации отчета: {html.escape(str(e))}"
 

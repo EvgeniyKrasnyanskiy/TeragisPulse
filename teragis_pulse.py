@@ -21,7 +21,6 @@ import tempfile
 import time
 import logging
 from utils import get_formatted_date, get_time_with_date, format_name_short
-from reports import generate_daily_report
 from dotenv import load_dotenv
 try:
     import pyperclip
@@ -151,11 +150,13 @@ class App(customtkinter.CTk):
     def __init__(self):
         super().__init__()
         
-        # 0. Удаляем файлы сессии Telethon (основной и временные)
-        for f in ["bot_session.session", "bot_session.session-journal", "bot_session.session-wal"]:
+        # 0. Удаляем только временные файлы журнала SQLite-сессии (саму сессию сохраняем между запусками)
+        for f in ["bot_session.session-journal", "bot_session.session-wal"]:
             if os.path.exists(f):
-                try: os.remove(f)
-                except: pass
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
 
         # 0.5. Базовые переменные состояния (должны быть созданы ПЕРВЫМИ)
         self.sounds_enabled = False
@@ -332,12 +333,9 @@ class App(customtkinter.CTk):
         self.after(200, self.alarm_manager.tick)
         self.after(500, self.report_manager.schedule_reports)
 
-        # 1. Запускаем "движок" бота (создает поток)
+        # Запускаем "движок" бота (сам выставит _enabled и статус)
         if self.tg_bot:
-            self.after(1000, self.tg_bot.start)  
-            
-            # 2. Через 2 секунды (когда прокси и поток точно готовы) переключаем в ВКЛ
-            self.after(2000, self._auto_enable_bot)
+            self.after(1000, self.tg_bot.start)
 
         # self._schedule_auto_reports() # Устарело, теперь управляется ReportManager
         
@@ -796,9 +794,9 @@ class App(customtkinter.CTk):
                 for i, row in enumerate(data, 1):
                     surname, forename, series_name, _, _, note, pid, sid = row
                     
-                    f_parts = forename.strip().split()
+                    f_parts = (forename or "").strip().split()
                     inits = "".join([p[0].upper() + "." for p in f_parts if p])
-                    display_name = f"{surname.upper()} {inits}"
+                    display_name = f"{(surname or '').upper()} {inits}".strip()
 
                     emoji = ""
                     # Сравниваем даты начала/конца именно с window_date (целевой датой)
@@ -1401,18 +1399,16 @@ class App(customtkinter.CTk):
                 self.last_completed_count = 0
                 self.last_remaining_count = 0
                 
-                # Сообщаем боту, что наступил новый день
+                # Сообщаем боту, что наступил новый день (потокобезопасно с очисткой файлов состояния)
                 if hasattr(self, 'tg_bot') and self.tg_bot:
-                    if hasattr(self.tg_bot, '_list_message_ids'):
-                        self.tg_bot._list_message_ids.clear()
+                    if hasattr(self.tg_bot, 'reset_daily_state'):
+                        self.tg_bot.reset_daily_state()
                     if hasattr(self.tg_bot, 'set_completed_count'):
                         self.tg_bot.set_completed_count(0)
                     if hasattr(self.tg_bot, 'set_shift_end'):
                         self.tg_bot.set_shift_end("--:--")
-                    self.tg_bot._last_msg_id = None
-                    self.tg_bot._last_msg_date = None
                     if self.tg_bot._enabled and getattr(self.tg_bot, '_connection_state', '') == "connected":
-                        self.tg_bot.trigger_force_update()
+                        self.tg_bot.trigger_force_update(force=True)
 
 
             # --- ПЕРЕНЕСЕНО ВЫШЕ (бывший блок 2) ---
@@ -1758,13 +1754,8 @@ class App(customtkinter.CTk):
                 window_date = self.parse_date_safe(date_val)
                 today_obj = date.today()
 
-                # Списки для разделения отчетов
-                new_patients_1ro = []
-                new_patients_2ro = []
-
                 for row in data:
                     pid, sid = int(row[6]), int(row[7])
-                    series_name = str(row[2]).strip()
 
                     # ЛОГИКА НОВЫХ
                     if first_date_by_series.get(sid) == window_date:
@@ -1772,47 +1763,16 @@ class App(customtkinter.CTk):
                         is_repeat = has_real_history.get(pid, False)
 
                         if not is_repeat:
-                            first_series_by_patient[pid] = sid 
-
-                        # Данные для CSV
-                        if window_date == today_obj:
-                            surname = str(row[0]).strip()
-                            forename_full = str(row[1]).strip() if row[1] else ""
-                            
-                            name_parts = forename_full.split()
-                            i = f"{name_parts[0][0].upper()}." if len(name_parts) > 0 else ""
-                            o = f"{name_parts[1][0].upper()}." if len(name_parts) > 1 else ""
-                            
-                            full_patient_name = f"{surname} {i}{o}".strip().upper()
-
-                            patient_info = {
-                                "patient_name": full_patient_name,
-                                "comment": str(row[5]) if row[5] else "",
-                                "is_repeat_plan": is_repeat,
-                            }
-                            
-                            if series_name.startswith("2"):
-                                new_patients_2ro.append(patient_info)
-                            else:
-                                new_patients_1ro.append(patient_info)
+                            first_series_by_patient[pid] = sid
 
                     # ЛОГИКА СИНЕГО (Финал)
                     l_date = last_inserted_by_series.get(sid)
                     if (l_date and window_date == l_date) or (l_date is None and max_any_by_series.get(sid) == window_date):
                         last_fraction_dict[pid] = sid
 
-                # ОБНОВЛЕНИЕ ОТЧЕТОВ (Точечное, в зависимости от выбранной колонки)
-                if window_date == today_obj:
-                    try:
-                        if series_key == "1":
-                            generate_daily_report(new_patients_1ro, report_date=window_date, subfolder="1RO")
-                        elif series_key == "2":
-                            generate_daily_report(new_patients_2ro, report_date=window_date, subfolder="2RO")
-                        else:
-                            generate_daily_report(new_patients_1ro, report_date=window_date, subfolder="1RO")
-                            generate_daily_report(new_patients_2ro, report_date=window_date, subfolder="2RO")
-                    except Exception as e:
-                        logger.error(f"[TPulse] Ошибка синхронизации отчетов при клике: {e}")
+                # Актуализируем ежедневный отчёт по полным данным дня через ReportManager (без перезаписи фильтрами ячейки)
+                if window_date == today_obj and hasattr(self, 'report_manager') and self.report_manager:
+                    self.report_manager._trigger_async_daily_reports()
 
             # Открываем окно в главном потоке
             self._ui_call(
@@ -2104,9 +2064,9 @@ class App(customtkinter.CTk):
                 sid = int(row[7])
 
                 # 1. Форматируем ФИО (ИВАНОВ И. П.)
-                f_parts = forename.strip().split()
+                f_parts = (forename or "").strip().split()
                 inits = "".join([p[0].upper() + "." for p in f_parts if p])
-                display_name = f"{surname.upper()} {inits}"
+                display_name = f"{(surname or '').upper()} {inits}".strip()
 
                 # 2. Определяем эмоджи
                 emoji = ""

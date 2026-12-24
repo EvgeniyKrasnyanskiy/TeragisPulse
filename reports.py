@@ -5,6 +5,7 @@ reports.py — модуль автоматической генерации еж
 
 import csv
 import logging
+import re
 from datetime import date
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Union
@@ -30,7 +31,7 @@ def load_doctors(filepath: Path = DOCTORS_FILE) -> List[str]:
         logger.debug(f"[Reports] {filepath.name} не найден — все врачи будут '-'")
         return []
     try:
-        with filepath.open(encoding="utf-8") as f:
+        with filepath.open(encoding="utf-8-sig") as f:
             return [line.strip() for line in f if line.strip()]
     except Exception as e:
         logger.error(f"[Reports] Ошибка чтения {filepath.name}: {e}")
@@ -123,7 +124,8 @@ def generate_daily_report(data_rows: List[Dict[str, Any]], report_date: Optional
         
 def generate_custom_patient_excel_report(data_rows: List[List[Any]], dept_num: Union[int, str], period_str: str) -> Optional[Path]:
     """Генерирует детальный CSV-отчет (детальная история)."""
-    filename = f"Detailed_Report_RO{dept_num}_{period_str}.csv"
+    safe_period = re.sub(r'[\\/:*?"<>|]+', '_', str(period_str))
+    filename = f"Detailed_Report_RO{dept_num}_{safe_period}.csv"
     
     # Определяем папку назначения (Отделение / Год / Месяц)
     dept_label = f"{dept_num}RO"
