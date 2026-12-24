@@ -7,8 +7,12 @@ from database import execute_query, logger, close_db_pool, DatabaseError
 from datetime import datetime, date, timedelta
 import configparser
 import gc
+import html
 from collections import Counter
-import winsound 
+try:
+    import winsound
+except ImportError:
+    winsound = None
 import threading
 import os
 import sys
@@ -19,7 +23,10 @@ import logging
 from utils import get_formatted_date, get_time_with_date, format_name_short
 from reports import generate_daily_report
 from dotenv import load_dotenv
-import pyperclip
+try:
+    import pyperclip
+except ImportError:
+    pyperclip = None
 from translit_manager import TranslitManager
 
 # Загрузка переменных окружения
@@ -57,8 +64,9 @@ logging.getLogger('telethon').setLevel(logging.WARNING)
 logging.getLogger('telethon.network.mtprotosender').setLevel(logging.ERROR)
 
 # БЛОК УМНОГО ИМПОРТА
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 config_init = configparser.ConfigParser()
-config_init.read('config.ini', encoding='utf-8-sig')
+config_init.read(os.path.join(_BASE_DIR, 'config.ini'), encoding='utf-8-sig')
 
 USE_WS = config_init.getboolean('telegram', 'use_ws', fallback=False)
 
@@ -161,6 +169,9 @@ class App(customtkinter.CTk):
         self.idle_start_time = datetime.now()
         
         # Внутренние технические переменные
+        self._stop_event = threading.Event()
+        self._update_lock = threading.Lock()
+        self._on_treatment_lock = threading.Lock()
         self.current_data = []
         self.padding = 10
         self.gc_counter = 0
@@ -168,6 +179,15 @@ class App(customtkinter.CTk):
         self.duplicate_dates = {}
         self.last_duplicate_count = -1
         self._is_updating = False
+        self._pending_force_update = False
+        self._is_updating_on_treatment = False
+        self._slider_after_id = None
+        self._data_after_id = None
+        self._loading_clients = False
+        self._loading_calendar = False
+        self.active_calendar_id = None
+        self.known_ids_today = set()
+        self.last_patient_id = None
         
         # Менеджеры (прокси и будильник) создаются позже, после создания виджетов
 
@@ -210,8 +230,14 @@ class App(customtkinter.CTk):
         self.client_row_height = self.cfg.getint('table_clients', 'row_height', fallback=30)
         self.client_header_font_size = self.cfg.getint('table_clients', 'header_font_size', fallback=12)
         self.client_cell_font_size = self.cfg.getint('table_clients', 'cell_font_size', fallback=14)
-        self.limit_fio = self.cfg.getint('table_clients', 'limit_fio', fallback=20)
-        self.limit_comment = self.cfg.getint('table_clients', 'limit_comment', fallback=40)
+        self.limit_fio = self.cfg.getint(
+            'table_clients', 'max_chars_fio',
+            fallback=self.cfg.getint('table_clients', 'limit_fio', fallback=20)
+        )
+        self.limit_comment = self.cfg.getint(
+            'table_clients', 'max_chars_comment',
+            fallback=self.cfg.getint('table_clients', 'limit_comment', fallback=40)
+        )
         
         # 3. Построение GUI (Сначала создаем всё визуальное)
         # В старой версии тут было только табло
@@ -253,25 +279,22 @@ class App(customtkinter.CTk):
         self.create_settings_frame()
         self.create_canvas()
         
-        # Вспомогательная отладка
-        if hasattr(self, 'debug_print_columns'):
+        # Вспомогательная отладка (только при явном включении в config.ini)
+        if self.cfg.getboolean('logic', 'debug_columns', fallback=False) and hasattr(self, 'debug_print_columns'):
             self.debug_print_columns()
 
         # 4. Запуск фоновых задач и защиты
-        # Запуск Watchdog (Защита от перевода времени)
+        # Watchdog: фиксирует скачки системного времени (сон/NTP) и освежает данные без падения приложения
         def watchdog():
             last_t = time.time()
-            while True:
-                time.sleep(1)
+            while not self._stop_event.wait(1):
                 curr_t = time.time()
                 delta = curr_t - last_t - 1
                 if abs(delta) > 60:
-                    logger.error(f"[TPulse] Watchdog: Обнаружен скачок времени ({delta:.1f} сек), программа будет закрыта")
-                    messagebox.showerror("Критическая ошибка", 
-                                       f"Обнаружен скачок времени ({delta:.1f} сек),\nПрограмма будет закрыта")
-                    os._exit(0)
+                    logger.warning(f"[TPulse] Watchdog: обнаружен скачок системного времени ({delta:.1f} сек), обновляю данные")
+                    self._ui_call(self.update_data, True)
                 last_t = curr_t
-        
+
         threading.Thread(target=watchdog, daemon=True).start()
 
         # Инициализация менеджеров
@@ -357,55 +380,85 @@ class App(customtkinter.CTk):
         import time
         from identification import identification_func
 
-        # Параметры подключения из .env с фолбеком на старый конфиг
+        # Параметры подключения из .env с фолбеком на config.ini
         conn_params = {
-            "user": os.getenv('DB_USER', config_init.get('db', 'db_user', fallback='')),
-            "password": os.getenv('DB_PASS', config_init.get('db', 'db_password', fallback='')),
-            "dbname": os.getenv('DB_NAME', config_init.get('db', 'database', fallback='')),
-            "host": os.getenv('DB_HOST', config_init.get('db', 'db_host', fallback='')),
-            "port": os.getenv('DB_PORT', config_init.get('db', 'db_port', fallback=''))
+            "user": os.getenv('DB_USER', config_init.get('postgresql', 'user', fallback=config_init.get('db', 'db_user', fallback=''))),
+            "password": os.getenv('DB_PASS', config_init.get('postgresql', 'password', fallback=config_init.get('db', 'db_password', fallback=''))),
+            "dbname": os.getenv('DB_NAME', config_init.get('postgresql', 'database', fallback=config_init.get('db', 'database', fallback=''))),
+            "host": os.getenv('DB_HOST', config_init.get('postgresql', 'host', fallback=config_init.get('db', 'db_host', fallback=''))),
+            "port": os.getenv('DB_PORT', config_init.get('postgresql', 'port', fallback=config_init.get('db', 'db_port', fallback=''))),
+            "connect_timeout": 5
         }
 
-        while True:
+        while not self._stop_event.is_set():
+            conn = None
+            cursor = None
             try:
                 conn = psycopg2.connect(**conn_params)
                 conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
                 cursor = conn.cursor()
                 cursor.execute("LISTEN series_changes")
-                # logger.info("[TPulse] БД-Слушатель: Канал поиска новых планов активен")
 
-                while True:
+                while not self._stop_event.is_set():
                     conn.poll()
                     while conn.notifies:
                         notify = conn.notifies.pop(0)
-                        notif_data = json.loads(notify.payload)
-                        
-                        # Твоя старая логика формирования текста
                         try:
-                            doc, phys, lay, off = identification_func(notif_data.get('note', ''))
-                        except:
+                            notif_data = json.loads(notify.payload)
+                        except Exception as json_err:
+                            logger.error(f"[TPulse] Ошибка JSON в уведомлении БД: {json_err}")
+                            continue
+
+                        try:
+                            doc, phys, lay, off = identification_func(notif_data.get('note', '') or '')
+                        except Exception:
                             doc, phys, lay, off = '🧑‍⚕ —', '☢ —', '—', '0'
 
-                        # Сборка сообщения
-                        dose_val = notif_data.get('totaldose', 0)
-                        frac_val = notif_data.get('fractionsnumber', 1)
-                        dose_step = round((dose_val / frac_val), 2)
-                        
-                        msg = (f"👤 <b>{notif_data.get('surname', '')} {notif_data.get('forename', '')}</b>\n\n"
-                               f"📊 {dose_step}Гр x {frac_val}фр = {dose_val}Гр\n"
-                               f"{doc}\n{phys}")
-                        
-                        if lay != '—':
-                            msg += f"\n\n📝 {lay}"
+                        # Безопасная обработка NULL/0 в полях дозы и фракций
+                        raw_dose = notif_data.get('totaldose')
+                        raw_frac = notif_data.get('fractionsnumber')
+                        try:
+                            dose_val = float(raw_dose) if raw_dose is not None else 0.0
+                        except (TypeError, ValueError):
+                            dose_val = 0.0
+                        try:
+                            frac_val = int(raw_frac) if raw_frac is not None else 0
+                        except (TypeError, ValueError):
+                            frac_val = 0
+                        dose_step = round((dose_val / frac_val), 2) if frac_val > 0 else 0.0
 
-                        # ОТПРАВКА через наш WebSocket бот
-                        if USE_WS and hasattr(self, 'tg_bot'):
-                            self.tg_bot.send_notification_from_db(msg, off, notif_data.get('name', ''))
-                    
-                    time.sleep(2) # Пауза опроса очереди уведомлений
+                        safe_surname = html.escape(str(notif_data.get('surname') or ''))
+                        safe_forename = html.escape(str(notif_data.get('forename') or ''))
+                        safe_doc = html.escape(str(doc))
+                        safe_phys = html.escape(str(phys))
+
+                        msg = (f"👤 <b>{safe_surname} {safe_forename}</b>\n\n"
+                               f"📊 {dose_step}Гр x {frac_val}фр = {dose_val}Гр\n"
+                               f"{safe_doc}\n{safe_phys}")
+
+                        if lay and lay != '—':
+                            msg += f"\n\n📝 {html.escape(str(lay))}"
+
+                        if USE_WS and hasattr(self, 'tg_bot') and self.tg_bot:
+                            self.tg_bot.send_notification_from_db(msg, off, notif_data.get('name') or '')
+
+                    if self._stop_event.wait(2):
+                        break
             except Exception as e:
                 logger.error(f"[TPulse] Ошибка БД-Слушателя: {e}. Реконнект через 10 сек")
-                time.sleep(10)
+                if self._stop_event.wait(10):
+                    break
+            finally:
+                if cursor is not None:
+                    try:
+                        cursor.close()
+                    except Exception:
+                        pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
                 
     # КОНЕЦ БЛОКА НОВЫХ СЕРИЙ
 
@@ -530,12 +583,33 @@ class App(customtkinter.CTk):
 
         self._attach_log_handler()
 
+    def _ui_call(self, func, *args, **kwargs):
+        """Безопасно выполняет обновление GUI в основном потоке Tkinter."""
+        try:
+            if threading.current_thread() is threading.main_thread():
+                if self.winfo_exists():
+                    func(*args, **kwargs)
+            else:
+                self.after(0, lambda: self._safe_run_ui(func, *args, **kwargs))
+        except Exception:
+            pass
+
+    def _safe_run_ui(self, func, *args, **kwargs):
+        """Обёртка для выполнения UI-колбэка с защитой от закрытого окна."""
+        try:
+            if self.winfo_exists():
+                func(*args, **kwargs)
+        except Exception:
+            pass
+
     def _set_db_status(self, ok: bool) -> None:
-        """Обновляет индикатор статуса БД в GUI."""
-        if ok:
-            self.db_status_label.configure(text="DB: OK", text_color="#4CAF50")
-        else:
-            self.db_status_label.configure(text="DB: ERR", text_color="#FF4444")
+        """Обновляет индикатор статуса БД в GUI (потокобезопасно)."""
+        def _apply():
+            if ok:
+                self.db_status_label.configure(text="DB: OK", text_color="#4CAF50")
+            else:
+                self.db_status_label.configure(text="DB: ERR", text_color="#FF4444")
+        self._ui_call(_apply)
 
 
     def _attach_log_handler(self):
@@ -566,8 +640,11 @@ class App(customtkinter.CTk):
         self.sounds_enabled = self.sound_switch.get() == 1
         status = "включены" if self.sounds_enabled else "выключены"
         # logger.info(f"[TPulse] Звуковые оповещения {status}")
-        if self.sounds_enabled:
-            winsound.Beep(1000, 200)
+        if self.sounds_enabled and winsound is not None:
+            try:
+                winsound.Beep(1000, 200)
+            except Exception:
+                pass
 
     # def _update_log_label(self, msg, color):
         # """Обновляет лейбл последнего лога (вызывается только из главного потока)."""
@@ -764,13 +841,22 @@ class App(customtkinter.CTk):
         
     # ЧАСЫ И БУДИЛЬНИК
 
+    def _schedule_slider_refresh(self):
+        """Дебаунс перерисовки при движении ползунков размеров таблицы."""
+        if self._slider_after_id is not None:
+            try:
+                self.after_cancel(self._slider_after_id)
+            except Exception:
+                pass
+        self._slider_after_id = self.after(120, lambda: self.update_data(force=True))
+
     def update_col_width(self, value):
         self.col_width = int(value)
-        self.update_data(force=True)
+        self._schedule_slider_refresh()
 
     def update_row_height(self, value):
         self.row_height = int(value)
-        self.update_data(force=True)
+        self._schedule_slider_refresh()
 
     # CANVAS (ХОЛСТ) 
     def create_canvas(self):
@@ -1043,7 +1129,7 @@ class App(customtkinter.CTk):
             self._set_db_status(True)
         except DatabaseError:
             self._set_db_status(False)
-            return
+            return {}
 
         duplicate_dates = {}
         
@@ -1070,111 +1156,139 @@ class App(customtkinter.CTk):
         return duplicate_dates
 
     # ЦИКЛ ОБНОВЛЕНИЯ ГЛАВНОЙ ТАБЛИЦЫ (5 сек) 
+    def _schedule_next_data_update(self):
+        """Планирует следующее периодическое обновление таблицы (без дублей таймеров)."""
+        if self._stop_event.is_set():
+            return
+        if self._data_after_id is not None:
+            try:
+                self.after_cancel(self._data_after_id)
+            except Exception:
+                pass
+        self._data_after_id = self.after(5000, self.update_data)
+
     def update_data(self, force=False):
         """Запуск обновления данных в фоновом потоке с защитой от наслоения."""
-        if not force and self._is_updating:
+        if self._stop_event.is_set():
             return
-            
-        self._is_updating = True
+        with self._update_lock:
+            if self._is_updating:
+                if force:
+                    self._pending_force_update = True
+                return
+            self._is_updating = True
+
         threading.Thread(target=self._update_data_worker, args=(force,), daemon=True).start()
 
     def _update_data_worker(self, force=False):
         """Воркер для получения данных из БД в фоновом потоке."""
-        self.gc_counter += 1
-        if self.gc_counter >= 12: 
-            gc.collect()
-            self.gc_counter = 0
-
-        query = f'''
-        WITH RECURSIVE dates AS (
-            SELECT CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' AS visitdate
-            UNION ALL
-            SELECT visitdate + INTERVAL '1 day' 
-            FROM dates 
-            WHERE visitdate < CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days'
-        ), all_dates AS ( SELECT visitdate::date FROM dates )
-        SELECT
-            all_dates.visitdate,
-            COALESCE(planned."1РО", 0), COALESCE(completed."1РО", 0), COALESCE(total."1РО", 0),
-            COALESCE(planned."2РО", 0), COALESCE(completed."2РО", 0), COALESCE(total."2РО", 0),
-            COALESCE(planned."Другое", 0), COALESCE(completed."Другое", 0), COALESCE(total."Другое", 0),
-            COALESCE(planned."Всего", 0), COALESCE(completed."Всего", 0), COALESCE(total."Всего", 0)
-        FROM all_dates
-        LEFT JOIN (
-            SELECT tc.visitdate,
-                COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
-                COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
-                COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
-                COUNT(DISTINCT tu.patient_id) AS "Всего"
-            FROM tcalendar tc 
-            JOIN tseries ts ON tc.series_id = ts.series_id 
-            JOIN tpatient tu ON ts.patient_id = tu.patient_id
-            WHERE tc.visitdate BETWEEN 
-                CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
-                AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days' 
-                AND tc.calendar_status_id = %s
-            GROUP BY tc.visitdate
-        ) AS planned ON all_dates.visitdate = planned.visitdate
-        LEFT JOIN (
-            SELECT tc.visitdate,
-                COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
-                COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
-                COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
-                COUNT(DISTINCT tu.patient_id) AS "Всего"
-            FROM tcalendar tc 
-            JOIN tseries ts ON tc.series_id = ts.series_id 
-            JOIN tpatient tu ON ts.patient_id = tu.patient_id
-            WHERE tc.visitdate BETWEEN 
-                CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
-                AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days' 
-                AND tc.calendar_status_id = %s
-            GROUP BY tc.visitdate
-        ) AS completed ON all_dates.visitdate = completed.visitdate
-        LEFT JOIN (
-            SELECT tc.visitdate,
-                COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
-                COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
-                COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
-                COUNT(DISTINCT tu.patient_id) AS "Всего"
-            FROM tcalendar tc 
-            JOIN tseries ts ON tc.series_id = ts.series_id 
-            JOIN tpatient tu ON ts.patient_id = tu.patient_id
-            WHERE tc.visitdate BETWEEN 
-                CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
-                AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days'
-            GROUP BY tc.visitdate
-        ) AS total ON all_dates.visitdate = total.visitdate
-        ORDER BY all_dates.visitdate DESC;
-        '''
-        
         try:
-            # Все LIKE паттерны передаем явно
-            params = (
-                '1%', '2%', '1%', '2%', self.STATUS_PLANNED_ID,  # Для planned
-                '1%', '2%', '1%', '2%', self.STATUS_COMPLETED_ID, # Для completed
-                '1%', '2%', '1%', '2%'                           # Для total
-            )
-            data = execute_query(query, params)
-            self.after(0, lambda: self._set_db_status(True))
-        except DatabaseError:
-            self.after(0, lambda: self._set_db_status(False))
-            self._is_updating = False
-            # Планируем следующую попытку даже при ошибке
+            self.gc_counter += 1
+            if self.gc_counter >= 12: 
+                gc.collect()
+                self.gc_counter = 0
+
+            query = f'''
+            WITH RECURSIVE dates AS (
+                SELECT CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' AS visitdate
+                UNION ALL
+                SELECT visitdate + INTERVAL '1 day' 
+                FROM dates 
+                WHERE visitdate < CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days'
+            ), all_dates AS ( SELECT visitdate::date FROM dates )
+            SELECT
+                all_dates.visitdate,
+                COALESCE(planned."1РО", 0), COALESCE(completed."1РО", 0), COALESCE(total."1РО", 0),
+                COALESCE(planned."2РО", 0), COALESCE(completed."2РО", 0), COALESCE(total."2РО", 0),
+                COALESCE(planned."Другое", 0), COALESCE(completed."Другое", 0), COALESCE(total."Другое", 0),
+                COALESCE(planned."Всего", 0), COALESCE(completed."Всего", 0), COALESCE(total."Всего", 0)
+            FROM all_dates
+            LEFT JOIN (
+                SELECT tc.visitdate,
+                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
+                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
+                    COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
+                    COUNT(DISTINCT tu.patient_id) AS "Всего"
+                FROM tcalendar tc 
+                JOIN tseries ts ON tc.series_id = ts.series_id 
+                JOIN tpatient tu ON ts.patient_id = tu.patient_id
+                WHERE tc.visitdate BETWEEN 
+                    CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
+                    AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days' 
+                    AND tc.calendar_status_id = %s
+                GROUP BY tc.visitdate
+            ) AS planned ON all_dates.visitdate = planned.visitdate
+            LEFT JOIN (
+                SELECT tc.visitdate,
+                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
+                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
+                    COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
+                    COUNT(DISTINCT tu.patient_id) AS "Всего"
+                FROM tcalendar tc 
+                JOIN tseries ts ON tc.series_id = ts.series_id 
+                JOIN tpatient tu ON ts.patient_id = tu.patient_id
+                WHERE tc.visitdate BETWEEN 
+                    CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
+                    AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days' 
+                    AND tc.calendar_status_id = %s
+                GROUP BY tc.visitdate
+            ) AS completed ON all_dates.visitdate = completed.visitdate
+            LEFT JOIN (
+                SELECT tc.visitdate,
+                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
+                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
+                    COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
+                    COUNT(DISTINCT tu.patient_id) AS "Всего"
+                FROM tcalendar tc 
+                JOIN tseries ts ON tc.series_id = ts.series_id 
+                JOIN tpatient tu ON ts.patient_id = tu.patient_id
+                WHERE tc.visitdate BETWEEN 
+                    CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
+                    AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days'
+                GROUP BY tc.visitdate
+            ) AS total ON all_dates.visitdate = total.visitdate
+            ORDER BY all_dates.visitdate DESC;
+            '''
+            
+            try:
+                # Все LIKE паттерны передаем явно
+                params = (
+                    '1%', '2%', '1%', '2%', self.STATUS_PLANNED_ID,  # Для planned
+                    '1%', '2%', '1%', '2%', self.STATUS_COMPLETED_ID, # Для completed
+                    '1%', '2%', '1%', '2%'                           # Для total
+                )
+                data = execute_query(query, params)
+                self._set_db_status(True)
+            except DatabaseError:
+                self._set_db_status(False)
+                if not force:
+                    self._ui_call(self._schedule_next_data_update)
+                return
+                
+            if isinstance(data, list):
+                # Обнаружение дублей тоже в фоне
+                self.duplicate_dates = self.detect_duplicate_bookings() or {}
+                
+                if len(data) > self.TOTAL_DISPLAY_ROWS:
+                    data = data[:self.TOTAL_DISPLAY_ROWS]
+
+                # Все операции с GUI (изменение размеров, отрисовка) отправляем в главный поток
+                self._ui_call(self._update_gui_after_fetch, data, force)
+            elif not force:
+                self._ui_call(self._schedule_next_data_update)
+        except Exception as e:
+            logger.error(f"[TPulse] Ошибка обновления главной таблицы: {e}")
             if not force:
-                self.after(5000, self.update_data)
-            return
-            
-        if isinstance(data, list):
-            # Обнаружение дублей тоже в фоне
-            self.duplicate_dates = self.detect_duplicate_bookings()
-            
-            if len(data) > self.TOTAL_DISPLAY_ROWS:
-                data = data[:self.TOTAL_DISPLAY_ROWS]
-
-            # Все операции с GUI (изменение размеров, отрисовка) отправляем в главный поток
-            self.after(0, lambda d=data, f=force: self._update_gui_after_fetch(d, f))
-
-        self._is_updating = False
+                self._ui_call(self._schedule_next_data_update)
+        finally:
+            run_pending_force = False
+            with self._update_lock:
+                self._is_updating = False
+                if self._pending_force_update:
+                    self._pending_force_update = False
+                    run_pending_force = True
+            if run_pending_force and not self._stop_event.is_set():
+                self._ui_call(self.update_data, True)
 
     def _update_gui_after_fetch(self, data, force):
         """Обновление GUI после успешного получения данных из БД."""
@@ -1187,11 +1301,13 @@ class App(customtkinter.CTk):
         self.draw_table(data)
         
         if not force:
-            self.after(5000, self.update_data)
+            self._schedule_next_data_update()
 
     # ЦИКЛ ОБНОВЛЕНИЯ ВЕРХНЕЙ ПАНЕЛИ (5 сек) 
     def update_on_treatment_label_loop(self):
         """Цикл обновления верхней панели."""
+        if self._stop_event.is_set():
+            return
         try:
             self.update_on_treatment_label()
             self.after(5000, self.update_on_treatment_label_loop)
@@ -1200,7 +1316,13 @@ class App(customtkinter.CTk):
                 logger.error(f"[TPulse] Ошибка в цикле мониторинга: {e}")
 
     def update_on_treatment_label(self):
-        """Запуск фонового обновления табло."""
+        """Запуск фонового обновления табло с защитой от наслоения потоков."""
+        if self._stop_event.is_set():
+            return
+        with self._on_treatment_lock:
+            if self._is_updating_on_treatment:
+                return
+            self._is_updating_on_treatment = True
         threading.Thread(target=self._update_on_treatment_label_worker, daemon=True).start()
 
     def _update_on_treatment_label_worker(self):
@@ -1244,7 +1366,7 @@ class App(customtkinter.CTk):
             if self.last_notified_date != today_date:
                 try:
                     data_startup = execute_query(query_active, (today_date, self.STATUS_ON_TREATMENT_ID))
-                    self.after(0, lambda: self._set_db_status(True))
+                    self._set_db_status(True)
                     
                     if data_startup and isinstance(data_startup, list):
                         startup_ids = {row[4] for row in data_startup}
@@ -1348,7 +1470,11 @@ class App(customtkinter.CTk):
                     self.idle_start_time = now
 
                 if current_patient_id is not None:
-                    if self.sounds_enabled: winsound.Beep(1000, 400) 
+                    if self.sounds_enabled and winsound is not None:
+                        try:
+                            winsound.Beep(1000, 400)
+                        except Exception:
+                            pass
                     logger.info(f"[TPulse] На аппарате: {new_patient_str}")
                     self.idle_start_time = None
                 else:
@@ -1412,9 +1538,12 @@ class App(customtkinter.CTk):
                 if remaining_count > self.LOW_PATIENTS_THRESHOLD:
                     self.low_patients_notified = False
                 elif 0 < remaining_count <= self.LOW_PATIENTS_THRESHOLD and not self.low_patients_notified:
-                    if self.sounds_enabled:
+                    if self.sounds_enabled and winsound is not None:
                         for _ in range(7):
-                            winsound.Beep(1800, 200)
+                            try:
+                                winsound.Beep(1800, 200)
+                            except Exception:
+                                break
                             time.sleep(0.1)
                     self.low_patients_notified = True
 
@@ -1448,7 +1577,7 @@ class App(customtkinter.CTk):
                     
                     finish_dt = datetime.now() + timedelta(seconds=total_rem_sec)
                     finish_str = finish_dt.strftime("%H:%M")
-                    self.after(0, lambda s=finish_str: self.shift_end_label.configure(text=f"🏁 Конец в: {s}"))
+                    self._ui_call(self.shift_end_label.configure, text=f"🏁 Конец в: {finish_str}")
                     
                     # Отправляем в Telegram только если HH:MM изменилось
                     if hasattr(self, 'tg_bot') and self.tg_bot and self.tg_bot._enabled:
@@ -1457,7 +1586,7 @@ class App(customtkinter.CTk):
                                 self.tg_bot.set_shift_end(finish_str)
                                 self._last_tg_shift_end = finish_str
                 else:
-                    self.after(0, lambda: self.shift_end_label.configure(text="🏁 Конец в: --:--"))
+                    self._ui_call(self.shift_end_label.configure, text="🏁 Конец в: --:--")
                     if hasattr(self, 'tg_bot') and self.tg_bot and self.tg_bot._enabled:
                         if hasattr(self.tg_bot, 'set_shift_end'):
                             if "--:--" != getattr(self, '_last_tg_shift_end', ''):
@@ -1465,23 +1594,26 @@ class App(customtkinter.CTk):
                                 self._last_tg_shift_end = "--:--"
             except Exception as e:
                 logger.debug(f"[TPulse] Ошибка расчета времени окончания: {e}")
-                self.after(0, lambda: self.shift_end_label.configure(text="🏁 Конец в: --:--"))
+                self._ui_call(self.shift_end_label.configure, text="🏁 Конец в: --:--")
                 if hasattr(self, 'tg_bot') and self.tg_bot and self.tg_bot._enabled:
-                    if hasattr(self, 'tg_bot') and self.tg_bot._enabled:
-                        if hasattr(self.tg_bot, 'set_shift_end'):
-                            if "--:--" != getattr(self, '_last_tg_shift_end', ''):
-                                self.tg_bot.set_shift_end("--:--")
-                                self._last_tg_shift_end = "--:--"
+                    if hasattr(self.tg_bot, 'set_shift_end'):
+                        if "--:--" != getattr(self, '_last_tg_shift_end', ''):
+                            self.tg_bot.set_shift_end("--:--")
+                            self._last_tg_shift_end = "--:--"
 
 
             # 4. ОБНОВЛЕНИЕ ТЕКСТА В ИНТЕРФЕЙСЕ
-            self.on_treatment_label.configure(
+            self._ui_call(
+                self.on_treatment_label.configure,
                 text=f"Сейчас на аппарате: {new_patient_str}" if new_patient_str else "На аппарате: свободно",
                 text_color="#FFD700" if new_patient_str else "white",
                 font=("Helvetica", 16, "bold") if new_patient_str else ("Helvetica", 16)
             )
         except Exception as e:
             logger.error(f"[TPulse] Ошибка обновления табло: {e}")
+        finally:
+            with self._on_treatment_lock:
+                self._is_updating_on_treatment = False
 
     def check_and_log_incomplete_dose(self, patient_id, patient_name):
         """Проверяет пропущенные пучки. Пишет в лог ТОЛЬКО если они есть."""
@@ -1537,10 +1669,20 @@ class App(customtkinter.CTk):
 
     # ЛОГИКА ОКНА КЛИЕНТОВ 
     def on_cell_double_click_logic(self, date_val, series_key, status_key, color):
-            """Обработка двойного клика с синхронизацией цвета и отчета по истории лечения."""
-            if not status_key: 
-                return
-            
+        """Запускает загрузку списка клиентов в фоне без блокировки GUI."""
+        if not status_key or self._loading_clients:
+            return
+        self._loading_clients = True
+        self._ui_call(self.config, cursor="wait")
+        threading.Thread(
+            target=self._on_cell_double_click_worker,
+            args=(date_val, series_key, status_key, color),
+            daemon=True
+        ).start()
+
+    def _on_cell_double_click_worker(self, date_val, series_key, status_key, color):
+        """Фоновый воркер загрузки данных окна клиентов."""
+        try:
             status_id = self.STATUS_PLANNED_ID if status_key == 'Planned' else (self.STATUS_COMPLETED_ID if status_key == 'Completed' else None)
             status_filter = f"tc.calendar_status_id = {status_id}" if status_id else "1=1"
             
@@ -1570,7 +1712,9 @@ class App(customtkinter.CTk):
             '''
             try:
                 data = execute_query(query, (date_val,))
+                self._set_db_status(True)
             except DatabaseError:
+                self._set_db_status(False)
                 return
 
             series_ids = list({row[7] for row in data if row[7]})
@@ -1632,7 +1776,6 @@ class App(customtkinter.CTk):
 
                         # Данные для CSV
                         if window_date == today_obj:
-                            # --- ИСПРАВЛЕННЫЙ БЛОК ФОРМИРОВАНИЯ ИМЕНИ ---
                             surname = str(row[0]).strip()
                             forename_full = str(row[1]).strip() if row[1] else ""
                             
@@ -1640,7 +1783,6 @@ class App(customtkinter.CTk):
                             i = f"{name_parts[0][0].upper()}." if len(name_parts) > 0 else ""
                             o = f"{name_parts[1][0].upper()}." if len(name_parts) > 1 else ""
                             
-                            # Собираем ФИО с двумя инициалами
                             full_patient_name = f"{surname} {i}{o}".strip().upper()
 
                             patient_info = {
@@ -1649,7 +1791,6 @@ class App(customtkinter.CTk):
                                 "is_repeat_plan": is_repeat,
                             }
                             
-                            # Распределение по спискам на основе ПЕРВОЙ цифры серии
                             if series_name.startswith("2"):
                                 new_patients_2ro.append(patient_info)
                             else:
@@ -1664,22 +1805,26 @@ class App(customtkinter.CTk):
                 if window_date == today_obj:
                     try:
                         if series_key == "1":
-                            # Обновляем только отчет 1РО
                             generate_daily_report(new_patients_1ro, report_date=window_date, subfolder="1RO")
                         elif series_key == "2":
-                            # Обновляем только отчет 2РО
                             generate_daily_report(new_patients_2ro, report_date=window_date, subfolder="2RO")
                         else:
-                            # Если выбраны все (Other), обновляем оба
                             generate_daily_report(new_patients_1ro, report_date=window_date, subfolder="1RO")
                             generate_daily_report(new_patients_2ro, report_date=window_date, subfolder="2RO")
                     except Exception as e:
                         logger.error(f"[TPulse] Ошибка синхронизации отчетов при клике: {e}")
 
-            # Открываем окно
-            self.open_client_window(data, date_val, status_key, series_key, color,
-                                    new_patient_dict, last_fraction_dict,
-                                    first_series_by_patient)
+            # Открываем окно в главном потоке
+            self._ui_call(
+                self.open_client_window,
+                data, date_val, status_key, series_key, color,
+                new_patient_dict, last_fraction_dict, first_series_by_patient
+            )
+        except Exception as e:
+            logger.error(f"[TPulse] Ошибка загрузки списка клиентов: {e}")
+        finally:
+            self._loading_clients = False
+            self._ui_call(self.config, cursor="")
                                     
     def open_client_window(self, data, date_val, status_key, series_key, bg_color,
                            new_patient_dict=None, last_fraction_dict=None,
@@ -2021,10 +2166,11 @@ class App(customtkinter.CTk):
         text_to_copy = header + body + footer
         
         # 4. Копирование в буфер
-        try:
-            pyperclip.copy(text_to_copy)
-        except Exception as e:
-            logger.debug(f"[Clipboard] pyperclip error (full list): {e}")
+        if pyperclip is not None:
+            try:
+                pyperclip.copy(text_to_copy)
+            except Exception as e:
+                logger.debug(f"[Clipboard] pyperclip error (full list): {e}")
 
         self.clipboard_clear()
         self.clipboard_append(text_to_copy)
@@ -2061,68 +2207,81 @@ class App(customtkinter.CTk):
 
     # КАЛЕНДАРЬ ПАЦИЕНТА 
     def open_patient_calendar_window(self, patient_id):
-        """Открытие окна с календарём визитов пациента."""
- 
-        fio_query = "SELECT surname, forename FROM tpatient WHERE patient_id = %s"
+        """Загружает календарь визитов пациента в фоне и открывает окно."""
+        if self._loading_calendar:
+            return
+        self._loading_calendar = True
+        self._ui_call(self.config, cursor="wait")
+        threading.Thread(
+            target=self._patient_calendar_worker,
+            args=(patient_id,),
+            daemon=True
+        ).start()
+
+    def _patient_calendar_worker(self, patient_id):
+        """Фоновый воркер загрузки календаря пациента."""
         try:
-            patient_info = execute_query(fio_query, (patient_id,))
-            self._set_db_status(True)
-        except DatabaseError:
-            self._set_db_status(False)
-            patient_info = []
+            fio_query = "SELECT surname, forename FROM tpatient WHERE patient_id = %s"
+            try:
+                patient_info = execute_query(fio_query, (patient_id,))
+                self._set_db_status(True)
+            except DatabaseError:
+                self._set_db_status(False)
+                patient_info = []
 
-        patient_fio = f"ID: {patient_id}"
-        if isinstance(patient_info, list) and patient_info and patient_info[0]:
-            patient_fio = f"{patient_info[0][0]} {patient_info[0][1]}"
- 
-        # Устанавливаем курсор ожидания
-        self.config(cursor="wait")
-        self.update_idletasks()
+            patient_fio = f"ID: {patient_id}"
+            if isinstance(patient_info, list) and patient_info and patient_info[0]:
+                patient_fio = f"{patient_info[0][0]} {patient_info[0][1]}"
 
-        # ИЗМЕНЕНИЕ 1: Оптимизированный запрос через CTE с полями дозы
-        query = '''
-            WITH fraction_info AS (
+            query = '''
+                WITH fraction_info AS (
+                    SELECT 
+                        tfield.series_id,
+                        tf.fraction_order,
+                        TO_CHAR(MAX(tfp.insert_tms), 'HH24:MI:SS') as fact_time,
+                        (ARRAY_AGG(tfs.name ORDER BY (CASE WHEN tfs.name IN ('OK', 'NORMAL') THEN 1 ELSE 0 END) ASC, tfp.insert_tms DESC))[1] as detail_status
+                    FROM tfraction tf
+                    JOIN tfraction_part tfp USING (fraction_id)
+                    JOIN tfraction_status tfs ON tfp.fraction_status_id = tfs.fraction_status_id
+                    JOIN tfield ON tf.field_id = tfield.field_id
+                    WHERE tfield.series_id IN (SELECT series_id FROM tseries WHERE patient_id = %s)
+                    GROUP BY tfield.series_id, tf.fraction_order
+                )
                 SELECT 
-                    tfield.series_id,
-                    tf.fraction_order,
-                    TO_CHAR(MAX(tfp.insert_tms), 'HH24:MI:SS') as fact_time,
-                    (ARRAY_AGG(tfs.name ORDER BY (CASE WHEN tfs.name IN ('OK', 'NORMAL') THEN 1 ELSE 0 END) ASC, tfp.insert_tms DESC))[1] as detail_status
-                FROM tfraction tf
-                JOIN tfraction_part tfp USING (fraction_id)
-                JOIN tfraction_status tfs ON tfp.fraction_status_id = tfs.fraction_status_id
-                JOIN tfield ON tf.field_id = tfield.field_id
-                WHERE tfield.series_id IN (SELECT series_id FROM tseries WHERE patient_id = %s)
-                GROUP BY tfield.series_id, tf.fraction_order
-            )
-            SELECT 
-                tc.visitdate,
-                tc.visittime,
-                ts.name,                  -- Серия
-                tcs.name,                 -- Статус (календарный)
-                fi.fact_time,             -- Время (факт) из CTE
-                tc.note,
-                fi.detail_status,         -- Детальный статус из CTE
-                ts.series_id,
-                ts.totaldose,
-                ts.fractionsnumber
-            FROM tcalendar tc
-            JOIN tseries ts ON tc.series_id = ts.series_id
-            JOIN tcalendar_status tcs ON tc.calendar_status_id = tcs.calendar_status_id
-            LEFT JOIN fraction_info fi ON tc.series_id = fi.series_id AND tc.fraction_order = fi.fraction_order
-            WHERE ts.patient_id = %s
-            ORDER BY tc.visitdate ASC, tc.visittime ASC;
-        '''
- 
-        try:
-            # Передаем patient_id дважды (для CTE и для основного фильтра)
-            data = execute_query(query, (patient_id, patient_id))
-            self._set_db_status(True)
-        except DatabaseError:
-            self._set_db_status(False)
-            data = []
+                    tc.visitdate,
+                    tc.visittime,
+                    ts.name,                  -- Серия
+                    tcs.name,                 -- Статус (календарный)
+                    fi.fact_time,             -- Время (факт) из CTE
+                    tc.note,
+                    fi.detail_status,         -- Детальный статус из CTE
+                    ts.series_id,
+                    ts.totaldose,
+                    ts.fractionsnumber
+                FROM tcalendar tc
+                JOIN tseries ts ON tc.series_id = ts.series_id
+                JOIN tcalendar_status tcs ON tc.calendar_status_id = tcs.calendar_status_id
+                LEFT JOIN fraction_info fi ON tc.series_id = fi.series_id AND tc.fraction_order = fi.fraction_order
+                WHERE ts.patient_id = %s
+                ORDER BY tc.visitdate ASC, tc.visittime ASC;
+            '''
+
+            try:
+                data = execute_query(query, (patient_id, patient_id))
+                self._set_db_status(True)
+            except DatabaseError:
+                self._set_db_status(False)
+                data = []
+
+            self._ui_call(self._render_patient_calendar_window, patient_id, patient_fio, data)
+        except Exception as e:
+            logger.error(f"[TPulse] Ошибка загрузки календаря пациента {patient_id}: {e}")
         finally:
-            # Возвращаем обычный курсор
-            self.config(cursor="")
+            self._loading_calendar = False
+            self._ui_call(self.config, cursor="")
+
+    def _render_patient_calendar_window(self, patient_id, patient_fio, data):
+        """Отрисовка окна календаря пациента (только в основном потоке)."""
  
         # 0. Определяем родителя для нового окна (чтобы оно было поверх "Клиентов")
         master = self
@@ -2299,10 +2458,11 @@ class App(customtkinter.CTk):
                 hint_msg = "Фамилия скопирована"
 
             # Копирование через pyperclip (наиболее надежный кроссплатформенный способ)
-            try:
-                pyperclip.copy(text_str)
-            except Exception as e:
-                logger.debug(f"[Clipboard] pyperclip error: {e}")
+            if pyperclip is not None:
+                try:
+                    pyperclip.copy(text_str)
+                except Exception as e:
+                    logger.debug(f"[Clipboard] pyperclip error: {e}")
 
             # Дублируем через встроенный метод Tkinter для максимальной совместимости с VNC
             self.clipboard_clear()
@@ -2346,6 +2506,14 @@ class App(customtkinter.CTk):
             return
 
         try:
+            self._stop_event.set()
+            for after_id in (self._slider_after_id, self._data_after_id):
+                if after_id is not None:
+                    try:
+                        self.after_cancel(after_id)
+                    except Exception:
+                        pass
+
             # 1. Остановка бота
             if hasattr(self, 'tg_bot') and self.tg_bot:
                 try:

@@ -1,4 +1,5 @@
 import logging
+import threading
 from datetime import datetime, date
 from typing import List, Dict, Any, Optional, Callable, Set
 from database import execute_query, DatabaseError
@@ -13,6 +14,8 @@ class ReportManager:
         self.after = after_callback
         self.STATUS_COMPLETED_ID = status_ids.get('COMPLETED', 4)
         self.STATUS_PLANNED_ID = status_ids.get('PLANNED', 1)
+        self._report_lock = threading.Lock()
+        self._is_generating = False
 
     def schedule_reports(self) -> None:
         """Проверяет время каждую минуту и запускает отчет в ключевые точки."""
@@ -24,7 +27,7 @@ class ReportManager:
             report_times = ["11:59", "14:59", "17:59", "20:59", "23:59"]
             
             if current_time in report_times:
-                self.generate_daily_reports()
+                self._trigger_async_daily_reports()
                 # Чтобы не запустилось несколько раз в течение одной минуты
                 self.after(61000, self.schedule_reports)
             else:
@@ -34,8 +37,25 @@ class ReportManager:
             logger.error(f"[ReportManager] Ошибка в планировщике: {e}")
             self.after(60000, self.schedule_reports)
 
+    def _trigger_async_daily_reports(self) -> None:
+        """Запускает генерацию отчетов в фоновом потоке без блокировки GUI."""
+        if self._is_generating:
+            return
+        threading.Thread(target=self.generate_daily_reports, daemon=True).start()
+
     def generate_daily_reports(self) -> None:
         """Генерация отчетов по новым пациентам (первый день в курсе)."""
+        if not self._report_lock.acquire(blocking=False):
+            return
+        self._is_generating = True
+        try:
+            self._generate_daily_reports_impl()
+        finally:
+            self._is_generating = False
+            self._report_lock.release()
+
+    def _generate_daily_reports_impl(self) -> None:
+        """Внутренняя реализация генерации ежедневных отчетов."""
         r_date = datetime.now().date()
         
         query = '''

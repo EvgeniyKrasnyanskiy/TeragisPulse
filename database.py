@@ -80,16 +80,23 @@ def _get_pool() -> Optional[pool.ThreadedConnectionPool]:
             logger.error(f"[DBConnect]: ошибка создания пула: {e}")
             return None
 
-def close_db_pool() -> None:
+def _reset_pool(target_pool: Optional[pool.ThreadedConnectionPool] = None) -> None:
+    """Безопасно сбрасывает глобальный пул и закрывает его соединения."""
     global _pool
+    pool_to_close: Optional[pool.ThreadedConnectionPool] = None
     with _pool_lock:
-        if _pool is not None:
-            try:
-                _pool.closeall()
-                _pool = None
-                logger.info("[DBConnect]: Пул соединений успешно закрыт.")
-            except Exception as e:
-                logger.error(f"[DBConnect]: Ошибка при закрытии пула: {e}")
+        if target_pool is None or _pool is target_pool:
+            pool_to_close = _pool
+            _pool = None
+    if pool_to_close is not None:
+        try:
+            pool_to_close.closeall()
+        except Exception as ex:
+            logger.debug(f"[DBConnect] Ошибка при закрытии старого пула: {ex}")
+
+def close_db_pool() -> None:
+    _reset_pool()
+    logger.info("[DBConnect]: Пул соединений успешно закрыт.")
 
 def execute_query(query: str, params: Optional[Union[Tuple[Any, ...], List[Any]]] = None) -> List[Any]:
     """
@@ -102,6 +109,7 @@ def execute_query(query: str, params: Optional[Union[Tuple[Any, ...], List[Any]]
         raise DatabaseError("Не удалось инициализировать пул соединений")
 
     conn = None
+    pool_broken = False
     try:
         try:
             conn = p.getconn()
@@ -109,45 +117,55 @@ def execute_query(query: str, params: Optional[Union[Tuple[Any, ...], List[Any]]
                 raise psycopg2.OperationalError("Connection is closed")
         except (psycopg2.OperationalError, psycopg2.InterfaceError):
             logger.warning("[DBConnect]: Пул соединений невалиден, пытаюсь пересоздать...")
-            if conn and p:
-                p.putconn(conn, close=True)
-            
-            with _pool_lock:
-                global _pool
-                _pool = None 
-            
-            p = _get_pool() 
-            if p is None: 
+            if conn is not None:
+                try:
+                    p.putconn(conn, close=True)
+                except Exception:
+                    pass
+                conn = None
+
+            _reset_pool(p)
+
+            p = _get_pool()
+            if p is None:
                 raise DatabaseError("Не удалось пересоздать пул соединений")
             conn = p.getconn()
+            if conn.closed != 0:
+                raise psycopg2.OperationalError("Reopened connection is closed")
 
         conn.autocommit = True
         with conn.cursor() as cursor:
             cursor.execute(query, params)
-            
+
             # Если запрос возвращает данные (SELECT, RETURNING)
             if cursor.description:
                 result = cursor.fetchall()
             else:
                 result = []
-                
+
             return result
 
     except Exception as e:
         logger.error("[DBConnect] Database query error: %s", e)
         err_lower = str(e).lower()
-        # Если ошибка связана с потерей соединения, сбрасываем пул
-        if any(kw in err_lower for kw in ("connection", "timeout", "shutting down", "ssl", "closed")):
-            with _pool_lock:
-                _pool = None
+        # Если ошибка связана с потерей соединения, помечаем пул к пересозданию
+        if isinstance(e, (psycopg2.OperationalError, psycopg2.InterfaceError)) or any(
+            kw in err_lower for kw in ("connection", "timeout", "shutting down", "ssl", "closed")
+        ):
+            pool_broken = True
         raise DatabaseError(f"Ошибка выполнения запроса: {e}") from e
     finally:
-        if conn and p:
+        if conn is not None and p is not None:
             try:
-                try:
-                    conn.autocommit = False
-                except:
-                    pass
-                p.putconn(conn)
+                if not pool_broken and conn.closed == 0:
+                    try:
+                        conn.autocommit = False
+                    except Exception:
+                        pass
+                    p.putconn(conn)
+                else:
+                    p.putconn(conn, close=True)
             except Exception as ex:
                 logger.error(f"[DBConnect] Ошибка возврата соединения в пул: {ex}")
+        if pool_broken and p is not None:
+            _reset_pool(p)
