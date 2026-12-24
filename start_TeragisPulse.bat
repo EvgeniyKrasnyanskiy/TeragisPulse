@@ -1,6 +1,11 @@
 @echo off
-call venv\Scripts\activate.bat
+cd /d "%~dp0"
+if exist "venv\Scripts\activate.bat" call "venv\Scripts\activate.bat"
 
-:: Для запуска с консолью измените расширение файла main_new в папке с .pyw на .py
-
-start /b "" TeragisPulse.exe TeragisPulse.pyw
+:: Launch GUI without console window using pythonw.exe (fallback to python.exe)
+where pythonw.exe >nul 2>&1
+if %errorlevel%==0 (
+    start "" /b pythonw.exe teragis_pulse.py
+) else (
+    start "" /b python.exe teragis_pulse.py
+)
