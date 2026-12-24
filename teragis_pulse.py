@@ -21,6 +21,18 @@ import tempfile
 import time
 import logging
 from utils import get_formatted_date, get_time_with_date, format_name_short
+from pulse_service import (
+    parse_date_safe as svc_parse_date_safe,
+    format_fio_initials,
+    format_doctor_short,
+    format_dose_display,
+    compute_running_doses,
+    compute_shift_end,
+    compute_exposure_summary,
+    fetch_duplicate_bookings,
+    fetch_main_table_data,
+    build_today_list_for_bot,
+)
 from dotenv import load_dotenv
 try:
     import pyperclip
@@ -53,9 +65,6 @@ def ensure_single_instance():
     _lock_f = open(lock_file, "w")
     _lock_f.write(str(os.getpid()))
     # Не закрываем файл! Он закроется сам при выходе из программы.
-
-# Блокируем повторный запуск программы
-ensure_single_instance()
 
 # Подавляем болтливость Telethon
 logging.getLogger('telethon').setLevel(logging.WARNING)
@@ -727,115 +736,13 @@ class App(customtkinter.CTk):
         return getattr(self, 'last_bot_status', 'свободно')
 
     def _get_today_list_for_bot(self, target_date_str: str = None) -> dict:
-        """
-        Универсальная версия: возвращает список на сегодня или на указанную дату (dd.mm).
-        """
-        try:
-            # 1. Определяем целевую дату
-            if target_date_str:
-                # Превращаем "17.04" в "2026-04-17"
-                current_year = datetime.now().year
-                try:
-                    target_dt = datetime.strptime(f"{target_date_str}.{current_year}", "%d.%m.%Y")
-                except ValueError:
-                    return {'list_text': "❌ Неверный формат даты. Используйте ДД.ММ", 'last_event': "Ошибка ввода"}
-            else:
-                target_dt = datetime.now()
-
-            target_sql_str = target_dt.strftime('%Y-%m-%d')
-            window_date = target_dt.date()
-
-            # 2. Основной запрос (visitdate теперь зависит от target_sql_str)
-            query = '''
-                SELECT tu.surname, tu.forename, ts.name, tcs.calendar_status_id,
-                       tcs.name, ts.note, tu.patient_id, tc.series_id
-                FROM tcalendar tc
-                INNER JOIN tseries ts ON tc.series_id = ts.series_id
-                INNER JOIN tpatient tu ON ts.patient_id = tu.patient_id
-                INNER JOIN tcalendar_status tcs ON tc.calendar_status_id = tcs.calendar_status_id
-                WHERE tc.visitdate = %s
-                  AND tc.calendar_status_id = %s
-                ORDER BY tu.surname, tu.forename;
-            '''
-            try:
-                data = execute_query(query, (target_sql_str, self.STATUS_PLANNED_ID))
-            except DatabaseError:
-                return {'list_text': "⚠️ Ошибка подключения к базе данных", 'last_event': "Проверьте сеть"}
-
-            
-            new_p_count, end_p_count = 0, 0
-            lines = []
-            total_p = len(data) if isinstance(data, list) else 0
-
-            if total_p > 0:
-                series_ids = list({int(row[7]) for row in data})
-                patient_ids = list({int(row[6]) for row in data})
-                
-                placeholders_s = ','.join(['%s'] * len(series_ids))
-                placeholders_p = ','.join(['%s'] * len(patient_ids))
-
-                # Доп. запросы тоже должны учитывать контекст серий, активных на ту дату
-                # Вариант с CAST — самый надежный, работает во всех версиях Postgres и не путает Python
-                min_date_raw = execute_query(
-                    f"SELECT series_id, CAST(MIN(visitdate) AS DATE) FROM tcalendar WHERE series_id IN ({placeholders_s}) GROUP BY series_id", 
-                    tuple(series_ids)
-                )
-
-                last_ins_raw = execute_query(
-                    f"SELECT series_id, CAST(MAX(visitdate) AS DATE) FROM tcalendar WHERE series_id IN ({placeholders_s}) AND calendar_status_id = %s GROUP BY series_id", 
-                    tuple(series_ids) + (self.STATUS_PLANNED_ID,)
-                )
-                first_ever_raw = execute_query(f"SELECT patient_id, MIN(series_id) FROM tseries WHERE patient_id IN ({placeholders_p}) GROUP BY patient_id", tuple(patient_ids))
-                
-                first_series_map = {int(r[0]): int(r[1]) for r in first_ever_raw} if isinstance(first_ever_raw, list) else {}
-                first_dates = {int(r[0]): (r[1].date() if isinstance(r[1], datetime) else r[1]) for r in min_date_raw} if isinstance(min_date_raw, list) else {}
-                last_dates = {int(r[0]): (r[1].date() if isinstance(r[1], datetime) else r[1]) for r in last_ins_raw} if isinstance(last_ins_raw, list) else {}
-
-                for i, row in enumerate(data, 1):
-                    surname, forename, series_name, _, _, note, pid, sid = row
-                    
-                    f_parts = (forename or "").strip().split()
-                    inits = "".join([p[0].upper() + "." for p in f_parts if p])
-                    display_name = f"{(surname or '').upper()} {inits}".strip()
-
-                    emoji = ""
-                    # Сравниваем даты начала/конца именно с window_date (целевой датой)
-                    is_start = (first_dates.get(sid) == window_date)
-                    is_end = (last_dates.get(sid) == window_date)
-                    
-                    if is_end:
-                        emoji = "🏁"
-                        end_p_count += 1
-                    elif is_start:
-                        new_p_count += 1
-                        emoji = "🆕②" if sid > first_series_map.get(pid, sid) else "🆕"
-                    
-                    limit = 4 if str(series_name).startswith('2') else 3
-                    doc_parts = (note or "").strip().split()
-                    doc_display = f"({doc_parts[0].capitalize()[:limit]})" if doc_parts else "(-)"
-                    
-                    lines.append(f"{i}. {emoji}{display_name} {doc_display}")
-                
-                body = "\n".join(lines) + "\n"
-            else:
-                body = "Пациентов нет\n"
-
-            # 3. Заголовок и Футер (используем target_dt)
-            header = f"📝 Список на {get_formatted_date(target_dt)}:\n"
-            
-            total_today_data = execute_query("SELECT COUNT(DISTINCT ts.patient_id) FROM tcalendar tc JOIN tseries ts ON tc.series_id = ts.series_id WHERE tc.visitdate = %s", (target_sql_str,))
-            total_today = total_today_data[0][0] if isinstance(total_today_data, list) and total_today_data else 0
-
-            footer = f"Всего: {total_p} / +{new_p_count} / -{end_p_count} из {total_today}"
-            
-            return {
-                'list_text': header + body + footer,
-                'last_event': getattr(self, 'last_event_text', '') if not target_date_str else "Запрос списка"
-            }
-
-        except Exception as e:
-            logger.error(f"[TPulse] Критическая ошибка формирования списка: {e}")
-            return {'list_text': f"⚠️ Ошибка: {e}", 'last_event': "Сбой"}
+        """Универсальная версия: возвращает список на сегодня или на указанную дату (dd.mm)."""
+        return build_today_list_for_bot(
+            target_date_str=target_date_str,
+            status_planned_id=self.STATUS_PLANNED_ID,
+            last_event_text=getattr(self, 'last_event_text', ''),
+            execute_query_fn=execute_query,
+        )
         
     # ЧАСЫ И БУДИЛЬНИК
 
@@ -895,26 +802,8 @@ class App(customtkinter.CTk):
         self.update_idletasks()
 
     def parse_date_safe(self, date_val):
-        """
-        Безопасное преобразование даты с обработкой различных форматов.
-        
-        Args:
-            date_val: Значение даты (datetime, date, str или None)
-            
-        Returns:
-            date object или None при ошибке
-        """
-        if isinstance(date_val, datetime):
-            return date_val.date()
-        elif isinstance(date_val, date):
-            return date_val
-        elif isinstance(date_val, str):
-            try:
-                return datetime.strptime(date_val, '%Y-%m-%d').date()
-            except ValueError as e:
-                logger.warning(f"[TPulse] Ошибка парсинга даты: {date_val}, ошибка: {e}")
-                return None
-        return None
+        """Безопасное преобразование даты с обработкой различных форматов."""
+        return svc_parse_date_safe(date_val)
 
     def get_date_cell_color(self, date_val, today):
         """
@@ -1101,56 +990,22 @@ class App(customtkinter.CTk):
             self.on_cell_double_click_logic(date_val, series_key, status_key, fill_color)
 
     def detect_duplicate_bookings(self):
-        """
-        Обнаруживает даты, где у одного или более пациентов есть несколько записей.
-        
-        Returns:
-            dict: Словарь {дата: количество_пациентов_с_дублями}
-        """
-        query = f'''
-        SELECT 
-            tc.visitdate::date,
-            ts.patient_id,
-            COUNT(*) as visit_count
-        FROM tcalendar tc
-        JOIN tseries ts ON tc.series_id = ts.series_id
-        WHERE tc.visitdate BETWEEN 
-            CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
-            AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days'
-        GROUP BY tc.visitdate::date, ts.patient_id
-        HAVING COUNT(*) > 1
-        ORDER BY tc.visitdate DESC;
-        '''
-        
+        """Обнаруживает даты, где у одного или более пациентов есть несколько записей."""
         try:
-            data = execute_query(query, ())
+            duplicate_dates = fetch_duplicate_bookings(self.HISTORY_DAYS, self.FUTURE_DAYS, execute_query)
             self._set_db_status(True)
         except DatabaseError:
             self._set_db_status(False)
             return {}
 
-        duplicate_dates = {}
-        
-        if isinstance(data, list):
-            for row in data:
-                visit_date = self.parse_date_safe(row[0])
-                if visit_date:
-                    if visit_date not in duplicate_dates:
-                        duplicate_dates[visit_date] = 0
-                    duplicate_dates[visit_date] += 1
-            
-            # ЛОГИРОВАНИЕ 
-            current_count = len(duplicate_dates)
-            
-            # Логируем только если количество дат с дублями изменилось
-            if current_count != self.last_duplicate_count:
-                if current_count > 0:
-                    logger.info(f"[TPulse] ВНИМАНИЕ: Обнаружено {current_count} дат с дублирующимися записями")
-                elif self.last_duplicate_count > 0:
-                    logger.info("[TPulse] ВСЕ ДУБЛИ ИСПРАВЛЕНЫ: Дублирующихся записей больше нет")
-                
-                self.last_duplicate_count = current_count
-        
+        current_count = len(duplicate_dates)
+        if current_count != self.last_duplicate_count:
+            if current_count > 0:
+                logger.info(f"[TPulse] ВНИМАНИЕ: Обнаружено {current_count} дат с дублирующимися записями")
+            elif self.last_duplicate_count > 0:
+                logger.info("[TPulse] ВСЕ ДУБЛИ ИСПРАВЛЕНЫ: Дублирующихся записей больше нет")
+            self.last_duplicate_count = current_count
+
         return duplicate_dates
 
     # ЦИКЛ ОБНОВЛЕНИЯ ГЛАВНОЙ ТАБЛИЦЫ (5 сек) 
@@ -1182,95 +1037,31 @@ class App(customtkinter.CTk):
         """Воркер для получения данных из БД в фоновом потоке."""
         try:
             self.gc_counter += 1
-            if self.gc_counter >= 12: 
+            if self.gc_counter >= 12:
                 gc.collect()
                 self.gc_counter = 0
 
-            query = f'''
-            WITH RECURSIVE dates AS (
-                SELECT CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' AS visitdate
-                UNION ALL
-                SELECT visitdate + INTERVAL '1 day' 
-                FROM dates 
-                WHERE visitdate < CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days'
-            ), all_dates AS ( SELECT visitdate::date FROM dates )
-            SELECT
-                all_dates.visitdate,
-                COALESCE(planned."1РО", 0), COALESCE(completed."1РО", 0), COALESCE(total."1РО", 0),
-                COALESCE(planned."2РО", 0), COALESCE(completed."2РО", 0), COALESCE(total."2РО", 0),
-                COALESCE(planned."Другое", 0), COALESCE(completed."Другое", 0), COALESCE(total."Другое", 0),
-                COALESCE(planned."Всего", 0), COALESCE(completed."Всего", 0), COALESCE(total."Всего", 0)
-            FROM all_dates
-            LEFT JOIN (
-                SELECT tc.visitdate,
-                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
-                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
-                    COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
-                    COUNT(DISTINCT tu.patient_id) AS "Всего"
-                FROM tcalendar tc 
-                JOIN tseries ts ON tc.series_id = ts.series_id 
-                JOIN tpatient tu ON ts.patient_id = tu.patient_id
-                WHERE tc.visitdate BETWEEN 
-                    CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
-                    AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days' 
-                    AND tc.calendar_status_id = %s
-                GROUP BY tc.visitdate
-            ) AS planned ON all_dates.visitdate = planned.visitdate
-            LEFT JOIN (
-                SELECT tc.visitdate,
-                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
-                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
-                    COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
-                    COUNT(DISTINCT tu.patient_id) AS "Всего"
-                FROM tcalendar tc 
-                JOIN tseries ts ON tc.series_id = ts.series_id 
-                JOIN tpatient tu ON ts.patient_id = tu.patient_id
-                WHERE tc.visitdate BETWEEN 
-                    CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
-                    AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days' 
-                    AND tc.calendar_status_id = %s
-                GROUP BY tc.visitdate
-            ) AS completed ON all_dates.visitdate = completed.visitdate
-            LEFT JOIN (
-                SELECT tc.visitdate,
-                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "1РО",
-                    COUNT(DISTINCT CASE WHEN ts.name LIKE %s THEN tu.patient_id END) AS "2РО",
-                    COUNT(DISTINCT CASE WHEN ts.name NOT LIKE %s AND ts.name NOT LIKE %s THEN tu.patient_id END) AS "Другое",
-                    COUNT(DISTINCT tu.patient_id) AS "Всего"
-                FROM tcalendar tc 
-                JOIN tseries ts ON tc.series_id = ts.series_id 
-                JOIN tpatient tu ON ts.patient_id = tu.patient_id
-                WHERE tc.visitdate BETWEEN 
-                    CURRENT_DATE - INTERVAL '{self.HISTORY_DAYS} days' 
-                    AND CURRENT_DATE + INTERVAL '{self.FUTURE_DAYS} days'
-                GROUP BY tc.visitdate
-            ) AS total ON all_dates.visitdate = total.visitdate
-            ORDER BY all_dates.visitdate DESC;
-            '''
-            
             try:
-                # Все LIKE паттерны передаем явно
-                params = (
-                    '1%', '2%', '1%', '2%', self.STATUS_PLANNED_ID,  # Для planned
-                    '1%', '2%', '1%', '2%', self.STATUS_COMPLETED_ID, # Для completed
-                    '1%', '2%', '1%', '2%'                           # Для total
+                data = fetch_main_table_data(
+                    self.HISTORY_DAYS,
+                    self.FUTURE_DAYS,
+                    self.STATUS_PLANNED_ID,
+                    self.STATUS_COMPLETED_ID,
+                    execute_query,
                 )
-                data = execute_query(query, params)
                 self._set_db_status(True)
             except DatabaseError:
                 self._set_db_status(False)
                 if not force:
                     self._ui_call(self._schedule_next_data_update)
                 return
-                
+
             if isinstance(data, list):
-                # Обнаружение дублей тоже в фоне
                 self.duplicate_dates = self.detect_duplicate_bookings() or {}
-                
+
                 if len(data) > self.TOTAL_DISPLAY_ROWS:
                     data = data[:self.TOTAL_DISPLAY_ROWS]
 
-                # Все операции с GUI (изменение размеров, отрисовка) отправляем в главный поток
                 self._ui_call(self._update_gui_after_fetch, data, force)
             elif not force:
                 self._ui_call(self._schedule_next_data_update)
@@ -1442,12 +1233,10 @@ class App(customtkinter.CTk):
                 new_patient_str = f"{surname} {forename} ({series_name})"
                 current_patient_id = p_id
 
-                # ФИО Доктора и форматирование имени
                 full_name_string = f"{surname} {forename}"
                 p_short = format_name_short(full_name_string)
-                doc_raw = (note or "").strip().split()
-                limit = 4 if str(series_name).startswith('2') else 3
-                doc_display = f" ({doc_raw[0].capitalize()[:limit]})" if doc_raw else ""
+                doc_part = format_doctor_short(note, series_name, empty_marker="")
+                doc_display = f" {doc_part}" if doc_part else ""
                 bot_status_str = f"{p_short}{doc_display}"
                 self.last_bot_status = bot_status_str
             else:
@@ -1562,32 +1351,15 @@ class App(customtkinter.CTk):
 
             # 1.2 РАСЧЕТ ВРЕМЕНИ ЗАВЕРШЕНИЯ СМЕНЫ (Задача 13)
             try:
-                raw_exp = float(exp_res[0][0]) if exp_res and exp_res[0][0] is not None else 0
-                exp_sec = raw_exp / 10.0
-                
-                # Раньше было if remaining_count > 0, теперь считаем, если есть хоть какая-то экспозиция
-                if exp_sec > 0 or remaining_count > 0:
-                    # Формула: экспозиция + кол-во * среднее время (из конфига)
-                    pauses_sec = remaining_count * self.AVG_TIME_PER_PATIENT * 60
-                    total_rem_sec = exp_sec + pauses_sec
-                    
-                    finish_dt = datetime.now() + timedelta(seconds=total_rem_sec)
-                    finish_str = finish_dt.strftime("%H:%M")
-                    self._ui_call(self.shift_end_label.configure, text=f"🏁 Конец в: {finish_str}")
-                    
-                    # Отправляем в Telegram только если HH:MM изменилось
-                    if hasattr(self, 'tg_bot') and self.tg_bot and self.tg_bot._enabled:
-                        if hasattr(self.tg_bot, 'set_shift_end'):
-                            if finish_str != getattr(self, '_last_tg_shift_end', ''):
-                                self.tg_bot.set_shift_end(finish_str)
-                                self._last_tg_shift_end = finish_str
-                else:
-                    self._ui_call(self.shift_end_label.configure, text="🏁 Конец в: --:--")
-                    if hasattr(self, 'tg_bot') and self.tg_bot and self.tg_bot._enabled:
-                        if hasattr(self.tg_bot, 'set_shift_end'):
-                            if "--:--" != getattr(self, '_last_tg_shift_end', ''):
-                                self.tg_bot.set_shift_end("--:--")
-                                self._last_tg_shift_end = "--:--"
+                raw_exp = exp_res[0][0] if exp_res and exp_res[0] else None
+                finish_str = compute_shift_end(raw_exp, remaining_count, self.AVG_TIME_PER_PATIENT)
+                self._ui_call(self.shift_end_label.configure, text=f"🏁 Конец в: {finish_str}")
+
+                if hasattr(self, 'tg_bot') and self.tg_bot and self.tg_bot._enabled:
+                    if hasattr(self.tg_bot, 'set_shift_end'):
+                        if finish_str != getattr(self, '_last_tg_shift_end', ''):
+                            self.tg_bot.set_shift_end(finish_str)
+                            self._last_tg_shift_end = finish_str
             except Exception as e:
                 logger.debug(f"[TPulse] Ошибка расчета времени окончания: {e}")
                 self._ui_call(self.shift_end_label.configure, text="🏁 Конец в: --:--")
@@ -1849,30 +1621,7 @@ class App(customtkinter.CTk):
         stats_label.pack(side=tk.LEFT, padx=15)
 
         # 4. СУММАРНАЯ ЭКСПОЗИЦИЯ (Задача 12)
-        # Делим на 10, так как в Teragis параметр 'SH' хранится в децисекундах (0.1 сек)
-        raw_val = sum(float(row[8]) for row in data if row[8] is not None)
-        total_seconds = raw_val / 10.0
-        
-        # Используем математическое округление для точности и возвращаем формат ЧЧ:ММ (Задача 15)
-        total_minutes = round(total_seconds / 60)
-        h = total_minutes // 60
-        m = total_minutes % 60
-        
-        # РАСЧЕТ ВРЕМЕНИ ОПЕРАТОРА (Экспозиция + паузы между пациентами)
-        # Применяется только для списка "Запланированных"
-        operator_info = ""
-        if status_key == 'Planned' and total_p > 0:
-            # Паузы: (кол-во - 1) * 7 минут
-            pauses_seconds = (total_p - 1) * 7 * 60
-            op_total_seconds = total_seconds + pauses_seconds
-            
-            # Округляем время с укладкой также через round()
-            op_total_minutes = round(op_total_seconds / 60)
-            op_h = op_total_minutes // 60
-            op_m = op_total_minutes % 60
-            operator_info = f"  (с укладкой ~{op_h:02d}:{op_m:02d})"
-
-        exposure_text = f"Сумма времени: {h:02d}:{m:02d}{operator_info}"
+        exposure_text = compute_exposure_summary(data, status_key, self.AVG_TIME_PER_PATIENT)
         
         exposure_label = customtkinter.CTkLabel(
             tool_frame,
@@ -2063,30 +1812,20 @@ class App(customtkinter.CTk):
                 pid = int(row[6])
                 sid = int(row[7])
 
-                # 1. Форматируем ФИО (ИВАНОВ И. П.)
-                f_parts = (forename or "").strip().split()
-                inits = "".join([p[0].upper() + "." for p in f_parts if p])
-                display_name = f"{(surname or '').upper()} {inits}".strip()
+                display_name = format_fio_initials(surname, forename)
 
                 # 2. Определяем эмоджи
                 emoji = ""
                 if pid in last_fraction_dict:
                     emoji = "🏁"
                 elif pid in new_patient_dict:
-                    # Если текущий sid больше самого первого sid в истории — это 2-й план
                     if sid > first_series_map.get(pid, sid):
                         emoji = "🆕②"
                     else:
                         emoji = "🆕"
 
                 # 3. Сокращаем фамилию доктора (1 отд = 3, 2 отд = 4)
-                limit = 4 if series_name.startswith('2') else 3
-                doc_parts = (note or "").strip().split()
-                if doc_parts:
-                    doc_name = doc_parts[0].capitalize()
-                    doc_display = f"({doc_name[:limit]})"
-                else:
-                    doc_display = "(-)"
+                doc_display = format_doctor_short(note, series_name, empty_marker="(-)")
 
                 lines.append(f"{i}. {emoji}{display_name} {doc_display}")
 
@@ -2278,44 +2017,11 @@ class App(customtkinter.CTk):
             ).grid(row=0, column=i, padx=5, sticky="w")
  
         if isinstance(data, list):
-            # Подсчет накопленной дозы по каждой строке
-            running_doses = []
-            series_completed_counts = {}
-            unique_series_ids = set()
-            total_completed_dose = 0.0
-            
-            for row in data:
-                if len(row) > 7 and row[7] is not None:
-                    unique_series_ids.add(row[7])
-                    
-            for row in data:
-                status_txt = str(row[3]) if row[3] else ""
-                is_completed = any(x in status_txt.lower() for x in ["отлечено", "completed", "заверш"])
-                
-                series_id = row[7]
-                totaldose = float(row[8]) if row[8] is not None else 0.0
-                fractionsnumber = int(row[9]) if row[9] is not None else 0
-                
-                single_dose = totaldose / fractionsnumber if fractionsnumber > 0 else 0.0
-                
-                if is_completed:
-                    series_completed_counts[series_id] = series_completed_counts.get(series_id, 0) + 1
-                    total_completed_dose += single_dose
-                    
-                current_series_dose = series_completed_counts.get(series_id, 0) * single_dose
-                running_doses.append((current_series_dose, total_completed_dose))
-
-            has_multiple_series = len(unique_series_ids) > 1
-            
-            def format_dose(val):
-                s = f"{val:.2f}"
-                if '.' in s:
-                    s = s.rstrip('0').rstrip('.')
-                return f"{s} Гр"
+            running_doses, has_multiple_series = compute_running_doses(data)
 
             for r, row in enumerate(data):
                 clr = "white"
- 
+
                 status_txt = str(row[3]) if row[3] else ""
                 detail_txt = str(row[6]) if (len(row) > 6 and row[6]) else ""
                 
@@ -2341,9 +2047,9 @@ class App(customtkinter.CTk):
                 # Форматируем дозу
                 series_dose, total_dose = running_doses[r]
                 if has_multiple_series:
-                    dose_txt = f"{format_dose(series_dose)} (всего: {format_dose(total_dose)})"
+                    dose_txt = f"{format_dose_display(series_dose)} (всего: {format_dose_display(total_dose)})"
                 else:
-                    dose_txt = format_dose(series_dose)
+                    dose_txt = format_dose_display(series_dose)
 
                 # Форматируем дату в DD.MM.YYYY
                 visit_date = row[0]
@@ -2474,10 +2180,16 @@ class App(customtkinter.CTk):
                     except Exception:
                         pass
 
-            # 1. Остановка бота
+            # 1. Остановка бота и транслита
+            if hasattr(self, 'translit_manager') and self.translit_manager:
+                try:
+                    self.translit_manager.stop()
+                except Exception:
+                    pass
+
             if hasattr(self, 'tg_bot') and self.tg_bot:
                 try:
-                    self.tg_bot.stop(reason="программа закрыта")
+                    self.tg_bot.stop(reason="программа закрыта", wait=True)
                 except Exception as e:
                     logger.error(f"[TPulse] Ошибка при остановке бота: {e}")
 
@@ -2502,13 +2214,15 @@ class App(customtkinter.CTk):
             logger.critical(f"[TPulse] Критическая ошибка в on_closing: {e}")
             os._exit(0)
 
-if __name__ == "__main__":
+def main():
+    ensure_single_instance()
     try:
         app = App()
-        
-        # Здесь обычно запускаются ваши таймеры или потоки
         logger.info("""########## >>> SYSTEM READY: TeragisPulse запущен <<< ##########""")
-        
         app.mainloop()
     except Exception as e:
-        logger.critical(f"[TPulse] Критическая ошибка при запуске TeragisPulse: {e}") 
+        logger.critical(f"[TPulse] Критическая ошибка при запуске TeragisPulse: {e}")
+
+
+if __name__ == "__main__":
+    main()
