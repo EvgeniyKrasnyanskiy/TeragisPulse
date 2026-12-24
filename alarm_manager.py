@@ -1,6 +1,9 @@
 import tkinter as tk
 import customtkinter
-import winsound
+try:
+    import winsound
+except ImportError:
+    winsound = None
 import threading
 import time
 from datetime import datetime, time as dt_time
@@ -18,6 +21,8 @@ class AlarmManager:
         self.alarm_time: Optional[dt_time] = None
         self.alarm_triggered = False
         self.default_time = default_time
+        self._alarm_generation = 0
+        self._dialog = None
 
     def tick(self) -> None:
         """Обновление часов и проверка будильника."""
@@ -49,33 +54,52 @@ class AlarmManager:
 
     def _trigger_alarm(self) -> None:
         """Воспроизведение звука и мигание."""
+        gen = self._alarm_generation
+
         def play_alarm():
+            if winsound is None:
+                return
             for _ in range(14):
                 try:
                     winsound.Beep(1200, 400)
                     time.sleep(0.1)
-                except:
+                except Exception:
                     break
 
         threading.Thread(target=play_alarm, daemon=True).start()
         self._blink_label(12)
-        self.after(8000, self._reset_alarm)
+        self.after(8000, lambda g=gen: self._reset_alarm(g))
 
     def _blink_label(self, count: int) -> None:
         if count <= 0:
             return
-        current = self.clock_label.cget("text_color")
-        next_color = "white" if current == "#FF3333" else "#FF3333"
-        self.clock_label.configure(text_color=next_color)
-        self.after(500, lambda: self._blink_label(count - 1))
+        try:
+            current = self.clock_label.cget("text_color")
+            next_color = "white" if current == "#FF3333" else "#FF3333"
+            self.clock_label.configure(text_color=next_color)
+            self.after(500, lambda: self._blink_label(count - 1))
+        except Exception:
+            pass
 
-    def _reset_alarm(self) -> None:
+    def _reset_alarm(self, generation: Optional[int] = None) -> None:
+        if generation is not None and generation != self._alarm_generation:
+            return
         self.alarm_time = None
         self.alarm_triggered = False
 
     def open_dialog(self, master: tk.Widget) -> None:
         """Диалог установки будильника."""
+        if self._dialog is not None:
+            try:
+                if self._dialog.winfo_exists():
+                    self._dialog.lift()
+                    self._dialog.focus_force()
+                    return
+            except Exception:
+                self._dialog = None
+
         dialog = customtkinter.CTkToplevel(master)
+        self._dialog = dialog
         dialog.title("Будильник")
         
         # Центрирование окна
@@ -104,21 +128,28 @@ class AlarmManager:
         btn_frame = customtkinter.CTkFrame(dialog, fg_color="transparent")
         btn_frame.pack(pady=10)
 
+        def on_close():
+            self._dialog = None
+            dialog.destroy()
+
         def on_set():
             raw = entry.get().strip()
             try:
                 t = datetime.strptime(raw, '%H:%M').time()
+                self._alarm_generation += 1
                 self.alarm_time = t
                 self.alarm_triggered = False
-                dialog.destroy()
+                on_close()
             except ValueError:
                 entry.configure(border_color="red")
 
         def on_reset():
+            self._alarm_generation += 1
             self.alarm_time = None
             self.alarm_triggered = False
-            dialog.destroy()
+            on_close()
 
+        dialog.protocol("WM_DELETE_WINDOW", on_close)
         customtkinter.CTkButton(btn_frame, text="Установить", width=110, command=on_set).pack(side=tk.LEFT, padx=5)
         customtkinter.CTkButton(btn_frame, text="Сбросить", width=100, fg_color="#555", hover_color="#777", command=on_reset).pack(side=tk.LEFT, padx=5)
 
