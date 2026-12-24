@@ -30,16 +30,29 @@ pip install -r requirements.txt
 ```bash
 python teragis_pulse.py
 ```
+Или используйте скрипты для Windows:
+- `start_TeragisPulse.bat` — фоновый запуск GUI (`pythonw.exe`).
+- `start_TeragisPulse.cmd` — запуск с консолью для диагностики.
+
+### 4. Тестирование
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## Структура проекта
 - `teragis_pulse.py` — основной файл приложения (GUI на CustomTkinter).
-- `database.py` — пул соединений и работа с PostgreSQL.
-- `report_manager.py` — управление расписанием и логикой отчетов.
+- `pulse_service.py` — чистая бизнес-логика, расчёты и SQL-выборки.
+- `database.py` — потокобезопасный пул соединений и работа с PostgreSQL.
+- `report_manager.py` — управление расписанием и фоновой логикой отчётов.
+- `reports.py` — генерация ежедневных и детальных CSV-отчётов.
 - `tg_bot_ws.py` / `tg_bot_xr.py` — реализация Telegram бота (WebS / XR).
 - `tg_bot_ws_cmd.py` — обработчики команд бота.
 - `proxy_manager.py` — управление внешними прокси-процессами.
-- `identification.py` — логика разбора заметок и идентификации персонала.
+- `translit_manager.py` — фоновая транслитерация (`Shift + ЛКМ`).
+- `alarm_manager.py` — часы и будильник в GUI.
+- `identification.py` — разбор заметок, нечёткий поиск и идентификация персонала.
 - `constants.py` — справочники врачей и эмодзи.
+- `tests/` — модульные тесты (`unittest`).
 - [TeragisNotifier](https://github.com/EvgeniyKrasnyanskiy/TeragisNotifier) — легковесный десктопный клиент (АРМ) для оператора на Xubuntu (вынесен в отдельный репозиторий).
 
 ## Команды Telegram Бота
