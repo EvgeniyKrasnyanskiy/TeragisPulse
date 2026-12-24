@@ -9,7 +9,7 @@ import re
 from datetime import date
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Union
-from difflib import SequenceMatcher
+from identification import match_doctor_surname
 
 _PROJECT_ROOT = Path(__file__).parent.resolve()
 
@@ -40,38 +40,8 @@ def load_doctors(filepath: Path = DOCTORS_FILE) -> List[str]:
 def extract_doctor(comment: Optional[str], doctors_list: List[str]) -> str:
     """
     Ищет фамилию врача в комментарии. Если не нашел — возвращает '-'.
-    
-    Использует нечеткое сравнение (расстояние Левенштейна через SequenceMatcher).
     """
-    if not comment or not doctors_list:
-        return "-"
-
-    # Нормализация строки: убираем лишние символы
-    normalized = comment.replace("/", " ").replace("\\", " ").replace(")", " ").replace("(", " ")
-    words = normalized.split()[:5] # Проверяем первые 5 слов
-    
-    best_match = "-"
-    highest_score = 0.0
-
-    for word in words:
-        # Очищаем слово от цифр и знаков препинания
-        clean = "".join(filter(str.isalpha, word))
-        if len(clean) < 3:
-            continue
-            
-        clean_lower = clean.lower()
-        for doc in doctors_list:
-            doc_lower = doc.lower()
-            score = SequenceMatcher(None, clean_lower, doc_lower).ratio()
-            if score > highest_score and score >= 0.75:
-                highest_score = score
-                best_match = doc.strip().capitalize()
-                
-            # Если нашли точное совпадение — сразу выходим
-            if score == 1.0:
-                return best_match
-
-    return best_match
+    return match_doctor_surname(comment, doctors_list)
 
 def generate_daily_report(data_rows: List[Dict[str, Any]], report_date: Optional[date] = None, subfolder: str = "1RO") -> None:
     """

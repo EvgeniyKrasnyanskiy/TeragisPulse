@@ -8,7 +8,7 @@ import re
 import os
 import html
 from database import execute_query, DatabaseError 
-from identification import identification_func
+from identification import identification_func, levenshtein_distance, fuzzy_match_tokens
 
 logger = logging.getLogger("TeragisPulse")
 LINK_PATTERN = re.compile(r"t\.me/(?:c/)?([^/]+)/(\d+)")
@@ -511,50 +511,12 @@ class BotCommands:
             await event.respond(f"❌ Критическая ошибка: {e}")
 
     def _levenshtein_distance(self, s1: str, s2: str) -> int:
-        """Вычисляет расстояние Левенштейна между двумя строками"""
-        if len(s1) < len(s2):
-            return self._levenshtein_distance(s2, s1)
-        if len(s2) == 0:
-            return len(s1)
-        
-        previous_row = range(len(s2) + 1)
-        for i, c1 in enumerate(s1):
-            current_row = [i + 1]
-            for j, c2 in enumerate(s2):
-                insertions = previous_row[j + 1] + 1
-                deletions = current_row[j] + 1
-                substitutions = previous_row[j] + (c1 != c2)
-                current_row.append(min(insertions, deletions, substitutions))
-            previous_row = current_row
-            
-        return previous_row[-1]
+        """Вычисляет расстояние Левенштейна между двумя строками."""
+        return levenshtein_distance(s1, s2)
 
     def _fuzzy_match(self, query: str, patient_fio: str) -> float:
-        """Рассчитывает нечеткое совпадение токенов на основе Левенштейна (0.0 - 1.0)"""
-        q_tokens = [t.lower() for t in query.split() if t]
-        p_tokens = [t.lower() for t in patient_fio.split() if t]
-        
-        if not q_tokens or not p_tokens:
-            return 0.0
-            
-        total_score = 0.0
-        for q_tok in q_tokens:
-            best_tok_score = 0.0
-            for p_tok in p_tokens:
-                if q_tok == p_tok:
-                    score = 1.0
-                elif p_tok.startswith(q_tok) or q_tok.startswith(p_tok):
-                    score = min(len(q_tok), len(p_tok)) / max(len(q_tok), len(p_tok)) * 0.8
-                else:
-                    dist = self._levenshtein_distance(q_tok, p_tok)
-                    max_len = max(len(q_tok), len(p_tok))
-                    score = (max_len - dist) / max_len if max_len > 0 else 0.0
-                
-                if score > best_tok_score:
-                    best_tok_score = score
-            total_score += best_tok_score
-            
-        return total_score / len(q_tokens)
+        """Рассчитывает нечеткое совпадение токенов на основе Левенштейна (0.0 - 1.0)."""
+        return fuzzy_match_tokens(query, patient_fio)
 
     async def _send_long_html(self, event, text: str, max_len: int = 4000):
         """Отправляет длинное HTML-сообщение частями, не превышая лимит Telegram."""
