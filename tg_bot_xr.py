@@ -20,6 +20,7 @@ import logging
 import subprocess
 import os
 import time
+import psutil
 from datetime import datetime, timedelta
 from utils import get_formatted_date, get_time_with_date
 
@@ -62,6 +63,7 @@ class TelegramBot:
         self._current_shift_end = "—"
         
         self._last_msg_date = None  # Хранит дату последнего отправленного сообщения
+        self._failures = 0
 
         # Пути Xray
         curr_dir = os.path.dirname(os.path.abspath(__file__))
@@ -81,9 +83,15 @@ class TelegramBot:
         """Устанавливает количество отлеченных пациентов."""
         self._current_completed_count = count
 
-    def trigger_force_update(self):
+    def trigger_force_update(self, force: bool = False):
         """Для совместимости: в HTTP версии цикл и так крутится, доп. логика не нужна."""
         pass
+
+    def reset_daily_state(self):
+        """Сбрасывает ID сообщений при смене суток."""
+        self._list_message_ids.clear()
+        self._last_msg_date = None
+        self._last_list_text = None
 
     def start(self):
         if self._running: return
@@ -112,7 +120,7 @@ class TelegramBot:
             self.start()
         return self._running
         
-    def stop(self, reason="вручную"):
+    def stop(self, reason="вручную", wait=True):
         self._running = False
         self._enabled = False
         self._stop_evt.set()
@@ -122,17 +130,24 @@ class TelegramBot:
         if self.status_callback:
             self.status_callback(False)
 
-        # Отправляем финальный статус в ТГ
-        try:
-            self._push_update(list_text=self._last_list_text)
-        except:
-            pass
+        # Отправляем финальный статус в ТГ без блокировки GUI
+        def _final_push():
+            try:
+                self._push_update(list_text=self._last_list_text)
+            except Exception as e:
+                logger.debug(f"[Bot_HTTP] Финальный статус не отправлен: {e}")
+
+        t = threading.Thread(target=_final_push, daemon=True)
+        t.start()
+        if wait:
+            t.join(timeout=2)
 
         if self._proxy_process:
-            try: 
+            try:
                 self._proxy_process.terminate()
-            except: 
+            except Exception:
                 pass
+            self._proxy_process = None
 
     def _build_message(self, list_text, on_treatment):
         """Собирает сообщение с разделителями."""
@@ -188,6 +203,7 @@ class TelegramBot:
         on_treatment = self._current_on_treatment
         full_text = self._build_message(list_text, on_treatment)
         
+        any_success = False
         for uid in self._admin_ids:
             mid = self._list_message_ids.get(uid)
             try:
@@ -195,31 +211,43 @@ class TelegramBot:
                 # Если сообщение есть И дата совпадает — редактируем.
                 # Иначе (даты нет, она другая или сообщения нет) — шлем новое.
                 if mid and self._last_msg_date == current_date:
-                    if not self._edit(uid, mid, full_text):
+                    if self._edit(uid, mid, full_text):
+                        any_success = True
+                    else:
                         new_mid = self._send(uid, full_text)
-                        if new_mid: 
+                        if new_mid:
                             self._list_message_ids[uid] = new_mid
+                            any_success = True
                 else:
                     new_mid = self._send(uid, full_text)
-                    if new_mid: 
+                    if new_mid:
                         self._list_message_ids[uid] = new_mid
+                        any_success = True
             except Exception as e:
                 logger.error(f"TelegramBot: Ошибка пуша для {uid}: {e}")
         
-        # Запоминаем дату после успешной итерации
-        self._last_msg_date = current_date
+        if any_success:
+            self._failures = 0
+            self._last_msg_date = current_date
+        else:
+            self._failures += 1
+            if self._failures >= MAX_FAILURES:
+                logger.warning(f"[Bot_HTTP] {self._failures} подряд неудачных попыток отправки в Telegram")
 
     def _send_loop(self):
         """Эта функция выполняется в отдельном потоке."""
-        # 1. Запуск прокси внутри потока
+        # 1. Запуск прокси внутри потока (только если не запущен ProxyManager-ом)
         if os.path.exists(self._xray_exe):
             try:
-                self._proxy_process = subprocess.Popen(
-                    [self._xray_exe, "-c", self._xray_config],
-                    cwd=os.path.dirname(self._xray_exe),
-                    creationflags=subprocess.CREATE_NO_WINDOW
-                )
-                time.sleep(1.5) 
+                already_running = any(p.name() == "xray.exe" for p in psutil.process_iter(['name']))
+                if not already_running:
+                    cmd = [self._xray_exe, "-c", self._xray_config] if os.path.exists(self._xray_config) else [self._xray_exe]
+                    self._proxy_process = subprocess.Popen(
+                        cmd,
+                        cwd=os.path.dirname(self._xray_exe),
+                        creationflags=subprocess.CREATE_NO_WINDOW
+                    )
+                    time.sleep(1.5)
             except Exception as e:
                 logger.error(f"TelegramBot: Ошибка прокси: {e}")
 
@@ -273,17 +301,37 @@ class TelegramBot:
 
     def _send(self, chat_id, text):
         try:
-            r = requests.post(f"https://api.telegram.org/bot{self._token}/sendMessage", 
-                              json={"chat_id": chat_id, "text": text}, proxies=PROXIES, timeout=SEND_TIMEOUT)
-            return r.json()['result']['message_id'] if r.json().get('ok') else None
-        except: return None
+            r = requests.post(
+                f"https://api.telegram.org/bot{self._token}/sendMessage",
+                json={"chat_id": chat_id, "text": text},
+                proxies=PROXIES,
+                timeout=SEND_TIMEOUT,
+            )
+            payload = r.json()
+            if payload.get('ok'):
+                return payload['result']['message_id']
+            logger.warning(f"[Bot_HTTP] sendMessage error ({chat_id}): {payload.get('description', r.status_code)}")
+            return None
+        except Exception as e:
+            logger.warning(f"[Bot_HTTP] sendMessage exception ({chat_id}): {e}")
+            return None
 
     def _edit(self, chat_id, message_id, text):
         try:
-            r = requests.post(f"https://api.telegram.org/bot{self._token}/editMessageText", 
-                              json={"chat_id": chat_id, "message_id": message_id, "text": text}, proxies=PROXIES, timeout=SEND_TIMEOUT)
-            return r.json().get('ok') or 'not modified' in r.json().get('description', '').lower()
-        except: return False
+            r = requests.post(
+                f"https://api.telegram.org/bot{self._token}/editMessageText",
+                json={"chat_id": chat_id, "message_id": message_id, "text": text},
+                proxies=PROXIES,
+                timeout=SEND_TIMEOUT,
+            )
+            payload = r.json()
+            if payload.get('ok') or 'not modified' in payload.get('description', '').lower():
+                return True
+            logger.warning(f"[Bot_HTTP] editMessageText error ({chat_id}): {payload.get('description', r.status_code)}")
+            return False
+        except Exception as e:
+            logger.warning(f"[Bot_HTTP] editMessageText exception ({chat_id}): {e}")
+            return False
 
     def _set_status(self, run):
         if self.status_callback: 

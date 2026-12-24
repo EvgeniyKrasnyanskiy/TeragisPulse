@@ -29,6 +29,7 @@ class BotCommands:
         
         self._cmd_list_msg_id = None
         self._cmd_list_date = None
+        self._cleanup_task_handle = None
 
     async def init_commands(self):
         """Регистрация обработчиков"""
@@ -52,7 +53,9 @@ class BotCommands:
                 events.NewMessage(pattern=pattern, incoming=True, func=self._is_admin)
             )
         
-        asyncio.create_task(self._cleanup_task())
+        if self._cleanup_task_handle and not self._cleanup_task_handle.done():
+            self._cleanup_task_handle.cancel()
+        self._cleanup_task_handle = asyncio.create_task(self._cleanup_task())
 
     async def _get_patients_dept_map(self, patient_ids: list) -> dict:
         """
@@ -242,15 +245,42 @@ class BotCommands:
         if self.add_admin_callback(new_id):
             await event.respond(f"✅ Пользователь <code>{new_id}</code> теперь в списке доверенных.", parse_mode='html')
         else:
-            await event.respond(f"ℹ️ Пользователь <code>{new_id}</code> уже был в списке.")
+            await event.respond(f"ℹ️ Пользователь <code>{new_id}</code> уже был в списке.", parse_mode='html')
 
     async def edit_handler(self, event):
         asyncio.create_task(self._silent_delete(event))
-        raw_text = event.message.message
-        args = re.sub(r'^/edit\s*', '', raw_text).strip()
-        if event.is_reply:
-            reply_msg = await event.get_reply_message()
-            await self.client.edit_message(event.chat_id, reply_msg.id, args, parse_mode='html')
+        raw_text = event.message.message or ""
+        args = re.sub(r'^/edit\s*', '', raw_text, count=1).strip()
+
+        try:
+            if event.is_reply:
+                if not args:
+                    return await event.respond("ℹ️ Укажите новый текст после <code>/edit</code>.", parse_mode='html')
+                reply_msg = await event.get_reply_message()
+                await self.client.edit_message(event.chat_id, reply_msg.id, args, parse_mode='html')
+                return
+
+            parts = args.split(None, 1)
+            if len(parts) == 2:
+                link_match = LINK_PATTERN.search(parts[0])
+                if link_match:
+                    peer_raw, msg_id_str = link_match.group(1), link_match.group(2)
+                    msg_id = int(msg_id_str)
+                    if "/c/" in parts[0] and peer_raw.isdigit():
+                        peer = int(f"-100{peer_raw}")
+                    else:
+                        peer = peer_raw
+                    await self.client.edit_message(peer, msg_id, parts[1].strip(), parse_mode='html')
+                    return
+
+            await event.respond(
+                "ℹ️ Ответьте на сообщение с <code>/edit новый текст</code> или укажите ссылку: "
+                "<code>/edit https://t.me/c/.../123 новый текст</code>",
+                parse_mode='html'
+            )
+        except Exception as e:
+            logger.error(f"[Bot_CMD] Ошибка редактирования сообщения: {e}")
+            await event.respond(f"❌ Не удалось отредактировать сообщение: {html.escape(str(e))}", parse_mode='html')
 
     async def list_handler(self, event):
         asyncio.create_task(self._silent_delete(event))
@@ -261,17 +291,24 @@ class BotCommands:
         await event.respond(self.build_message(data), parse_mode='html')
 
     async def _cleanup_task(self):
-        while True:
-            now = datetime.now()
-            target = datetime.combine(now.date(), dt_time(23, 59, 50))
-            wait = (target - now).total_seconds()
-            if wait < 0: wait += 86400
-            await asyncio.sleep(wait)
-            if self._cmd_list_msg_id:
-                try: await self.client.delete_messages(None, self._cmd_list_msg_id)
-                except: pass
-                finally:
-                    self._cmd_list_msg_id, self._cmd_list_date = None, None
+        try:
+            while True:
+                now = datetime.now()
+                target = datetime.combine(now.date(), dt_time(23, 59, 50))
+                wait = (target - now).total_seconds()
+                if wait < 0:
+                    wait += 86400
+                await asyncio.sleep(wait)
+                if isinstance(self._cmd_list_msg_id, tuple) and len(self._cmd_list_msg_id) == 2:
+                    chat_id, msg_id = self._cmd_list_msg_id
+                    try:
+                        await self.client.delete_messages(chat_id, msg_id)
+                    except Exception:
+                        pass
+                    finally:
+                        self._cmd_list_msg_id, self._cmd_list_date = None, None
+        except asyncio.CancelledError:
+            return
 
     async def msg_to_group_handler(self, event):
         """Отправка произвольного сообщения в группу 1 или 2"""
@@ -327,7 +364,7 @@ class BotCommands:
                 SELECT 
                     ts.patient_id,
                     COUNT(tc.calendar_id) as total_released_fr,
-                    SUM(ROUND((ts.totaldose / NULLIF(ts.fractionsnumber, 0))::numeric, 2)) as total_received_dose,
+                    COALESCE(SUM(ROUND((COALESCE(ts.totaldose, 0) / NULLIF(ts.fractionsnumber, 0))::numeric, 2)), 0) as total_received_dose,
                     MIN(ts.series_id) as first_series_id
                 FROM public.tcalendar tc
                 JOIN public.tseries ts ON tc.series_id = ts.series_id
@@ -406,10 +443,14 @@ class BotCommands:
                 seen_patients.add(p_id)
                 
                 # Форматируем Дозу: Предписано(1-я сер) / Получено(всего)
-                dose_format = f"{p_dose} / {round(float(r_dose), 2)}"
+                p_dose_val = round(float(p_dose), 2) if p_dose is not None else 0
+                r_dose_val = round(float(r_dose), 2) if r_dose is not None else 0.0
+                r_fr_val = r_fr if r_fr is not None else 0
+                p_fr_val = p_fr if p_fr is not None else 0
+                dose_format = f"{p_dose_val} / {r_dose_val}"
                 # Форматируем Фракции: Отпущено(всего) / Предписано(1-я сер)
-                fr_format = f"'{r_fr} / {p_fr}" 
-                patient_data = [fio.upper(), bd, sex, s_name, dose_format, fr_format, c_start, c_end]
+                fr_format = f"'{r_fr_val} / {p_fr_val}"
+                patient_data = [str(fio or "").strip().upper(), bd or "", sex or "", s_name or "", dose_format, fr_format, c_start or "", c_end or ""]
 
                 if effective_dept == dept_num:
                     unique_patients_count += 1
@@ -447,17 +488,21 @@ class BotCommands:
             final_rows.append([f"Выборка: {dept_label}, Период {period_raw}", "", "", "", "", "", "", ""])
 
             from reports import generate_custom_patient_excel_report
-            file_path = generate_custom_patient_excel_report(final_rows, dept_num, period_raw)
+            safe_period = re.sub(r'[\\/:*?"<>|]+', '_', period_raw)
+            file_path = await asyncio.to_thread(generate_custom_patient_excel_report, final_rows, dept_num, safe_period)
 
             if file_path and os.path.exists(file_path):
-                caption = (f"📊 Отчет по пациентам ({dept_label})\n"
-                           f"🏁 Период: {period_raw}\n"
-                           f"👥 Уникальных: {unique_patients_count}")
-                if unknown_count > 0 and dept_num != '0':
-                    caption += f"\n⚠️ Не определено: {unknown_count} (в конце файла)"
-                
-                await self.client.send_file(event.chat_id, str(file_path), caption=caption)
-                os.remove(str(file_path))
+                try:
+                    caption = (f"📊 Отчет по пациентам ({dept_label})\n"
+                               f"🏁 Период: {period_raw}\n"
+                               f"👥 Уникальных: {unique_patients_count}")
+                    if unknown_count > 0 and dept_num != '0':
+                        caption += f"\n⚠️ Не определено: {unknown_count} (в конце файла)"
+                    
+                    await self.client.send_file(event.chat_id, str(file_path), caption=caption)
+                finally:
+                    if os.path.exists(file_path):
+                        os.remove(str(file_path))
             else:
                 await event.respond("❌ Ошибка при сохранении файла.")
 
@@ -511,6 +556,83 @@ class BotCommands:
             
         return total_score / len(q_tokens)
 
+    async def _send_long_html(self, event, text: str, max_len: int = 4000):
+        """Отправляет длинное HTML-сообщение частями, не превышая лимит Telegram."""
+        if len(text) <= max_len:
+            await event.respond(text, parse_mode='html')
+            return
+
+        chunks = []
+        current = []
+        current_len = 0
+        for block in text.split("\n\n"):
+            block_len = len(block) + 2
+            if current and current_len + block_len > max_len:
+                chunks.append("\n\n".join(current))
+                current = [block]
+                current_len = len(block)
+            elif block_len > max_len:
+                if current:
+                    chunks.append("\n\n".join(current))
+                    current = []
+                    current_len = 0
+                for line in block.splitlines():
+                    if current_len + len(line) + 1 > max_len and current:
+                        chunks.append("\n".join(current))
+                        current = [line]
+                        current_len = len(line)
+                    else:
+                        current.append(line)
+                        current_len += len(line) + 1
+            else:
+                current.append(block)
+                current_len += block_len
+
+        if current:
+            chunks.append("\n\n".join(current))
+
+        for chunk in chunks:
+            await event.respond(chunk, parse_mode='html')
+
+    async def _search_patients_fuzzy(self, query_text: str, full_columns: bool = False):
+        """Ищет пациентов: сначала быстрым SQL ILIKE, при отсутствии совпадений — полным нечетким поиском."""
+        cols = (
+            "patient_id, surname, forename, title, birthdate, sex, patient_unique_number"
+            if full_columns else
+            "patient_id, surname, forename, title, birthdate"
+        )
+        tokens = [t.strip() for t in query_text.split() if len(t.strip()) >= 2]
+        res = []
+        if tokens:
+            like_clauses = []
+            params = []
+            for tok in tokens[:3]:
+                pattern = f"%{tok}%"
+                like_clauses.append("(surname ILIKE %s OR forename ILIKE %s)")
+                params.extend([pattern, pattern])
+            sql_fast = f"SELECT {cols} FROM tpatient WHERE {' OR '.join(like_clauses)}"
+            res = await asyncio.to_thread(self.execute_query, sql_fast, tuple(params))
+
+        def _score_rows(rows):
+            found = []
+            for row in rows:
+                p_id, surname, forename, title, birthdate = row[:5]
+                fio = f"{surname or ''} {forename or ''} {title or ''}".strip()
+                score = self._fuzzy_match(query_text, fio)
+                if score >= 0.4:
+                    found.append((row, fio, birthdate, score))
+            found.sort(key=lambda x: x[3], reverse=True)
+            return found
+
+        candidates = _score_rows(res) if res else []
+        if not candidates:
+            sql_all = f"SELECT {cols} FROM tpatient"
+            res_all = await asyncio.to_thread(self.execute_query, sql_all)
+            if not res_all:
+                return [], False
+            candidates = _score_rows(res_all)
+        return candidates, True
+
     async def find_patient_handler(self, event):
         """Нечеткий поиск пациентов по ФИО"""
         asyncio.create_task(self._silent_delete(event))
@@ -520,38 +642,27 @@ class BotCommands:
         if not query_text:
             return await event.respond("ℹ️ Пример: <code>/find_patient иванов иван</code>", parse_mode='html')
             
-        # Загружаем всех пациентов для поиска
-        sql = "SELECT patient_id, surname, forename, title, birthdate FROM tpatient"
         try:
-            res = await asyncio.to_thread(self.execute_query, sql)
+            candidates, has_rows = await self._search_patients_fuzzy(query_text, full_columns=False)
         except DatabaseError as e:
             logger.error(f"[Bot_CMD] Ошибка поиска пациентов в БД: {e}")
             return await event.respond("⚠️ Ошибка подключения к базе данных.")
             
-        if not res:
+        if not has_rows:
             return await event.respond("📭 База данных пациентов пуста.")
             
-        candidates = []
-        for p_id, surname, forename, title, birthdate in res:
-            fio = f"{surname or ''} {forename or ''} {title or ''}".strip()
-            score = self._fuzzy_match(query_text, fio)
-            if score >= 0.4:  # Порог сходства
-                candidates.append((p_id, fio, birthdate, score))
-                
-        # Сортируем по убыванию очков сходства
-        candidates.sort(key=lambda x: x[3], reverse=True)
-        
         if not candidates:
             return await event.respond(f"📭 Пациенты по запросу «<b>{html.escape(query_text)}</b>» не найдены.", parse_mode='html')
             
         # Выводим топ-10 совпадений
         response_lines = [f"🔍 Результаты поиска по запросу «<b>{html.escape(query_text)}</b>»:\n"]
-        for i, (p_id, fio, birthdate, score) in enumerate(candidates[:10], 1):
+        for i, (row, fio, birthdate, score) in enumerate(candidates[:10], 1):
+            p_id = row[0]
             bd_str = birthdate.strftime('%d.%m.%Y') if birthdate else "—"
-            response_lines.append(f"{i}. 👤 <b>{fio.upper()}</b> (ДР: {bd_str})")
+            response_lines.append(f"{i}. 👤 <b>{html.escape(fio.upper())}</b> (ДР: {bd_str})")
             response_lines.append(f"   👉 Получить инфо: /patient_{p_id}\n")
             
-        await event.respond("\n".join(response_lines), parse_mode='html')
+        await self._send_long_html(event, "\n".join(response_lines))
 
     async def patient_info_handler(self, event):
         """Получение подробной информации о пациенте по ID или нечеткому поиску имени"""
@@ -587,39 +698,28 @@ class BotCommands:
             
             patient_data = res_pat[0]
         else:
-            # Ищем нечетким поиском
-            sql_all = "SELECT patient_id, surname, forename, title, birthdate, sex, patient_unique_number FROM tpatient"
+            # Ищем нечетким поиском (сначала SQL ILIKE, при необходимости — полный перебор)
             try:
-                res_all = await asyncio.to_thread(self.execute_query, sql_all)
+                candidates, _ = await self._search_patients_fuzzy(query_arg, full_columns=True)
             except DatabaseError as e:
                 logger.error(f"[Bot_CMD] Ошибка поиска пациентов в БД: {e}")
                 return await event.respond("⚠️ Ошибка подключения к базе данных.")
-                
-            candidates = []
-            for row in res_all:
-                p_id, surname, forename, title, birthdate, sex, pun = row
-                fio = f"{surname or ''} {forename or ''} {title or ''}".strip()
-                score = self._fuzzy_match(query_arg, fio)
-                if score >= 0.4:
-                    candidates.append((row, fio, score))
-                    
-            candidates.sort(key=lambda x: x[2], reverse=True)
             
             if not candidates:
                 return await event.respond(f"📭 Пациенты по запросу «<b>{html.escape(query_arg)}</b>» не найдены.", parse_mode='html')
                 
             # Если точное совпадение одно (score >= 0.9) или кандидат ровно один с хорошим счетом
-            if len(candidates) == 1 or (candidates[0][2] >= 0.9 and (len(candidates) == 1 or candidates[1][2] < 0.8)):
+            if len(candidates) == 1 or (candidates[0][3] >= 0.9 and (len(candidates) == 1 or candidates[1][3] < 0.8)):
                 patient_data = candidates[0][0]
             else:
                 # Предлагаем список
                 response_lines = [f"❓ Найдено несколько похожих пациентов по запросу «<b>{html.escape(query_arg)}</b>». Какого именно прислать?\n"]
-                for i, (row, fio, score) in enumerate(candidates[:10], 1):
-                    p_id, _, _, _, birthdate, _, _ = row
+                for i, (row, fio, birthdate, score) in enumerate(candidates[:10], 1):
+                    p_id = row[0]
                     bd_str = birthdate.strftime('%d.%m.%Y') if birthdate else "—"
-                    response_lines.append(f"{i}. 👤 <b>{fio.upper()}</b> (ДР: {bd_str})")
+                    response_lines.append(f"{i}. 👤 <b>{html.escape(fio.upper())}</b> (ДР: {bd_str})")
                     response_lines.append(f"   👉 Получить инфо: /patient_{p_id}\n")
-                return await event.respond("\n".join(response_lines), parse_mode='html')
+                return await self._send_long_html(event, "\n".join(response_lines))
                 
         # Формируем полную красивую карточку для конкретного patient_data
         p_id, surname, forename, title, birthdate, sex, pun = patient_data
@@ -633,7 +733,7 @@ class BotCommands:
             age = today.year - birthdate.year - ((today.month, today.day) < (birthdate.month, birthdate.day))
             age_str = f" ({age} лет)"
             
-        gender = "Мужской" if sex == "male" else ("Женский" if sex == "female" else str(sex))
+        gender = "Мужской" if sex == "male" else ("Женский" if sex == "female" else str(sex or "—"))
         
         # Получаем серии (курсы лечения)
         sql_series = """
@@ -647,6 +747,26 @@ class BotCommands:
         except DatabaseError as e:
             logger.error(f"[Bot_CMD] Ошибка получения серий: {e}")
             res_series = []
+
+        # Пакетно получаем даты и счётчики по всем сериям пациента (без N+1)
+        dates_by_series = {}
+        series_ids = [int(r[0]) for r in res_series]
+        if series_ids:
+            ph = ','.join(['%s'] * len(series_ids))
+            sql_dates = f"""
+                SELECT series_id, MIN(visitdate), MAX(visitdate), COUNT(calendar_id)
+                FROM tcalendar
+                WHERE series_id IN ({ph}) AND calendar_status_id = %s
+                GROUP BY series_id
+            """
+            try:
+                res_dates = await asyncio.to_thread(
+                    self.execute_query, sql_dates, tuple(series_ids) + (self.STATUS_COMPLETED,)
+                )
+                for sid_row, first_d, last_d, cnt in res_dates:
+                    dates_by_series[int(sid_row)] = (first_d, last_d, cnt)
+            except DatabaseError:
+                pass
             
         series_blocks = []
         for s_id, s_name, plan_dose, plan_fr, note, insert_tms, s_status_id in res_series:
@@ -657,27 +777,18 @@ class BotCommands:
             _, _, _, office = identification_func(note) if note else ('🧑‍⚕ —', '☢ —', '—', '0')
             dept_str = f"{office}РО" if office in ['1', '2'] else "Прочее (0)"
             
-            # 3. Получаем даты первого и последнего завершенного сеанса в tcalendar
-            sql_dates = """
-                SELECT MIN(visitdate), MAX(visitdate), COUNT(calendar_id)
-                FROM tcalendar
-                WHERE series_id = %s AND calendar_status_id = %s
-            """
-            try:
-                res_dates = await asyncio.to_thread(self.execute_query, sql_dates, (s_id, self.STATUS_COMPLETED))
-            except DatabaseError:
-                res_dates = [(None, None, 0)]
-                
-            first_date_val, last_date_val, completed_fr = res_dates[0] if res_dates else (None, None, 0)
+            # 3. Даты первого и последнего завершенного сеанса
+            first_date_val, last_date_val, completed_fr = dates_by_series.get(int(s_id), (None, None, 0))
             
             first_session_str = first_date_val.strftime('%d.%m.%Y') if first_date_val else "—"
             last_session_str = last_date_val.strftime('%d.%m.%Y') if last_date_val else "—"
             
-            # 4. Подсчитываем реальную полученную дозу (суммируем dose_real по сеансам)
-            # В tcalendar завершенный сеанс означает, что фракция отпущена.
-            # Доза за одну фракцию = plan_dose / plan_fr (если plan_fr > 0)
-            single_dose = plan_dose / plan_fr if plan_fr and plan_fr > 0 else 0.0
-            received_dose = completed_fr * single_dose
+            # 4. Безопасный подсчет полученной дозы (защита от NULL/0)
+            plan_dose_val = float(plan_dose) if plan_dose is not None else 0.0
+            plan_fr_val = int(plan_fr) if plan_fr is not None else 0
+            completed_fr_val = int(completed_fr or 0)
+            single_dose = plan_dose_val / plan_fr_val if plan_fr_val > 0 else 0.0
+            received_dose = completed_fr_val * single_dose
             
             # 5. Статус серии
             status_map = {
@@ -692,13 +803,13 @@ class BotCommands:
             
             # Формируем блок серии
             block = (
-                f"🔸 <b>Серия:</b> «{html.escape(str(s_name))}»\n"
-                f"   🏥 <b>Отделение:</b> {dept_str} | 📌 <b>Статус:</b> {status_str}\n"
+                f"🔸 <b>Серия:</b> «{html.escape(str(s_name or '—'))}»\n"
+                f"   🏥 <b>Отделение:</b> {dept_str} | 📌 <b>Статус:</b> {html.escape(status_str)}\n"
                 f"   📅 <b>Создана:</b> {creation_date}\n"
                 f"   📅 <b>Первый сеанс:</b> {first_session_str}\n"
                 f"   📅 <b>Последний сеанс:</b> {last_session_str}\n"
-                f"   📈 <b>Фракции:</b> {completed_fr} из {plan_fr or 0}\n"
-                f"   ☢ <b>Доза:</b> {round(received_dose, 2)} Гр из {plan_dose or 0} Гр\n"
+                f"   📈 <b>Фракции:</b> {completed_fr_val} из {plan_fr_val}\n"
+                f"   ☢ <b>Доза:</b> {round(received_dose, 2)} Гр из {round(plan_dose_val, 2)} Гр\n"
                 f"   📝 <b>Примечание:</b> {html.escape(note or '—')}"
             )
             series_blocks.append(block)
@@ -706,13 +817,13 @@ class BotCommands:
         series_text = "\n\n".join(series_blocks) if series_blocks else "📭 Лечебные курсы не найдены."
         
         card_text = (
-            f"👤 <b>КАРТОЧКА ПАЦИЕНТА:</b> {fio}\n"
+            f"👤 <b>КАРТОЧКА ПАЦИЕНТА:</b> {html.escape(fio)}\n"
             f"─────────────────────\n"
             f"🆔 <b>ID пациента:</b> <code>{p_id}</code>\n"
-            f"🔢 <b>Уникальный номер:</b> <code>{pun or '—'}</code>\n"
+            f"🔢 <b>Уникальный номер:</b> <code>{html.escape(str(pun or '—'))}</code>\n"
             f"📅 <b>Дата рождения:</b> {bd_str}{age_str}\n"
-            f"🚻 <b>Пол:</b> {gender}\n\n"
+            f"🚻 <b>Пол:</b> {html.escape(gender)}\n\n"
             f"📚 <b>КУРСЫ ЛЕЧЕНИЯ (СЕРИИ):</b>\n\n"
             f"{series_text}"
         )
-        await event.respond(card_text, parse_mode='html')
+        await self._send_long_html(event, card_text)

@@ -93,6 +93,7 @@ class TelegramBot:
         self._last_was_empty = False
         self._connection_state = "stopped" # "connected" | "reconnecting" | "stopped"
         self._update_lock = None
+        self._stop_async_evt = None
         
         # 7. Подготавливаем объект команд (БЕЗ await здесь)
         self.commands = BotCommands(
@@ -130,10 +131,10 @@ class TelegramBot:
             except Exception as e:
                 logger.error(f"[Bot_WS]: Ошибка пред-загрузки статуса аппарата: {e}")
         
-        # 4. КРИТИЧНО: Сначала уведомляем GUI (меняем цвет кнопки), 
+        # 4. КРИТИЧНО: Сначала уведомляем GUI (меняем цвет кнопки на "переподключение"),
         # и только потом запускаем тяжелый поток
         if self.status_callback:
-            self.status_callback(True)
+            self.status_callback("reconnecting")
             
         # 5. Запускаем поток, который будет подключаться к прокси и Telegram
         # Это происходит в фоне, поэтому GUI не "виснет"
@@ -141,39 +142,38 @@ class TelegramBot:
         
     def toggle(self):
         """Переключатель состояния (Вкл/Выкл) для кнопки в GUI."""
-        if self._enabled: 
-            self.stop()
-            # Даём системе 0.5 сек, чтобы поток реально завершился
-            time.sleep(0.5) 
-        else: 
+        if self._enabled:
+            self.stop(wait=False)
+        else:
             self.start()
-            
-        if self.status_callback: 
-            self.status_callback(self._enabled)
         return self._enabled
 
-    def stop(self, reason="вручную"):
+    def stop(self, reason="вручную", wait=True):
         """Публичный метод для плановой остановки."""
         if not self._enabled:
             return
         
         self._enabled = False
-        self._connection_state = "disconnected" 
+        self._set_state("stopped")
         self._last_event = f"🔴 Рассылка (WebS) остановлена\n({reason})"
         
         loop = self._loop
         if loop and loop.is_running():
+            if self._stop_async_evt is not None:
+                try:
+                    loop.call_soon_threadsafe(self._stop_async_evt.set)
+                except RuntimeError:
+                    pass
             stop_task = asyncio.run_coroutine_threadsafe(
-                self._update_and_disconnect(), 
+                self._update_and_disconnect(),
                 loop
             )
-            try:
-                # Даем 5 секунд (было 3), чтобы завершить сетевые операции
-                stop_task.result(timeout=5)
-            except Exception as e:
-                logger.warning(f"[Bot_WS]: Не успел чисто закрыться: {e}") 
-        
-        self._loop = None
+            if wait:
+                try:
+                    # Даем 2 секунды при выходе из приложения, чтобы завершить сетевые операции
+                    stop_task.result(timeout=2)
+                except Exception as e:
+                    logger.warning(f"[Bot_WS]: Не успел чисто закрыться: {e}")
 
     # --- РАЗДЕЛ 2: СЕТЕВАЯ ЛОГИКА (Asyncio) ---
     
@@ -182,15 +182,15 @@ class TelegramBot:
         Создает НОВЫЙ цикл событий и держит его живым до явного stop()."""
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        self._stop_async_evt = asyncio.Event()
         try:
             self._loop.run_until_complete(self._main_logic())
         except Exception as e:
             logger.error(f"[Bot_WS] Ошибка в цикле событий: {e}")
         finally:
-            # Петля закрывается только здесь — после выхода из _main_logic,
-            # а _main_logic выходит только когда self._enabled == False
             self._loop.close()
             self._loop = None
+            self._stop_async_evt = None
             
     async def _main_logic(self):
         """Главный цикл переподключения и поддержания связи."""
@@ -264,7 +264,14 @@ class TelegramBot:
                     try:
                         # Легкая проверка связи
                         await asyncio.wait_for(self.client.get_me(), timeout=10)
-                        await asyncio.sleep(60) 
+                        if self._stop_async_evt is not None:
+                            try:
+                                await asyncio.wait_for(self._stop_async_evt.wait(), timeout=60)
+                                break
+                            except asyncio.TimeoutError:
+                                pass
+                        else:
+                            await asyncio.sleep(60)
                     except Exception as ping_err:
                         logger.warning(f"[Bot_WS]: Связь потеряна: {ping_err}")
                         break
@@ -274,14 +281,21 @@ class TelegramBot:
                 logger.error(f"[Bot_WS] Telethon (попытка #{attempt}): {e}")
             finally:
                 # Чистим за собой при любом выходе
+                if self._update_task and not self._update_task.done():
+                    self._update_task.cancel()
+                    try:
+                        await self._update_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    self._update_task = None
                 if self.client:
                     try:
                         await self.client.disconnect()
-                    except:
+                    except Exception:
                         pass
                     self.client = None
 
-        self._set_state("stopped")    
+        self._set_state("stopped")
 
     async def _periodic_update_loop(self):
         """Отдельная задача: обновляет данные в ТГ раз в XXX минут."""
@@ -437,14 +451,15 @@ class TelegramBot:
         started_str = self._started_at.strftime('%H:%M (%d.%m)') if self._started_at else "—"
         updated_str = get_time_with_date()
 
-        # 4. Собираем блоки
-        block1 = body if body else f"📝 Список на {get_formatted_date()}:\nПациентов нет"
-        block2 = self._last_event
+        # 4. Собираем блоки и экранируем потенциально небезопасные HTML-символы
+        raw_block1 = body if body else f"📝 Список на {get_formatted_date()}:\nПациентов нет"
+        block1 = html.escape(str(raw_block1))
+        block2 = html.escape(str(self._last_event)) if self._last_event else ""
         
         # Формируем подвал (на аппарате будет жирным)
         block3 = (f"☢️ На аппарате: <b>{safe_name}</b>\n"
                   f"✅ Отлечено: <b>{self._current_completed_count}</b>\n"
-                  f"🏁 Конец смены в: <b>{self._current_shift_end}</b>\n"
+                  f"🏁 Конец смены в: <b>{html.escape(str(self._current_shift_end))}</b>\n"
                   f"🕐 Бот запущен в {started_str}\n"
                   f"🔄 Обновлено в {updated_str}")
 
@@ -563,14 +578,23 @@ class TelegramBot:
         if self.status_callback:
             self.status_callback(state)
 
-    def trigger_force_update(self):
+    def reset_daily_state(self):
+        """Потокобезопасный сброс суточного состояния при смене дня."""
+        with self._date_lock:
+            self._last_msg_id = None
+            self._last_msg_date = None
+            self._last_text = ""
+            self._last_was_empty = False
+            self._delete_persisted_file(".tg_last_id")
+            self._delete_persisted_file(".tg_last_date")
+
+    def trigger_force_update(self, force: bool = False):
         """Мгновенно запускает цикл обновления вне расписания."""
         if self._enabled and self._loop and self._connection_state == "connected":
             try:
-                asyncio.run_coroutine_threadsafe(self._update_cycle(), self._loop)
-            except RuntimeError as e: 
+                asyncio.run_coroutine_threadsafe(self._update_cycle(force=force), self._loop)
+            except RuntimeError as e:
                 logger.error(f"[Bot_WS]: Ошибка принудительного обновления: {e}")
-                pass
 
     async def _update_and_disconnect(self):
         """Эта корутина выполняется в потоке asyncio. Финальный аккорд перед выключением."""
@@ -624,6 +648,15 @@ class TelegramBot:
             logger.error(f"[Bot_WS] Ошибка чтения ID: {e}")
         return None
 
+    def _delete_persisted_file(self, filename: str):
+        """Удаляет файл сохранённого состояния, если он существует."""
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception as e:
+            logger.debug(f"[Bot_WS] Ошибка удаления {filename}: {e}")
+
     def _save_persisted_id(self, msg_id: int):
         """ВАЖНО: Сохраняет ID последнего сообщения в файл."""
         try:
@@ -638,30 +671,34 @@ class TelegramBot:
     async def _async_db_notification_send(self, msg_text, office, plan_name):
         """Логика маршрутизации уведомлений."""
         try:
-            # Превращаем ID из конфига в числа сразу
-            ch1 = int(self.channel_1ro.strip())
-            ch2 = int(self.channel_2ro.strip())
-            
+            ch1_raw = str(self.channel_1ro or '').strip()
+            ch2_raw = str(self.channel_2ro or '').strip()
+            ch1 = int(ch1_raw) if ch1_raw.lstrip('-').isdigit() else None
+            ch2 = int(ch2_raw) if ch2_raw.lstrip('-').isdigit() else None
+            plan_str = str(plan_name or '')
+
             target_chat = ch1
-            
-            if plan_name.lower().startswith('test'):
-                target_chat = int(self._config.get('telegram', 'channel_id_test', fallback='-1001925265025'))
+
+            if plan_str.lower().startswith('test'):
+                test_raw = str(self._config.get('telegram', 'channel_id_test', fallback='-1001925265025')).strip()
+                target_chat = int(test_raw) if test_raw.lstrip('-').isdigit() else ch1
             elif office == '1':
                 target_chat = ch1
             elif office == '2':
                 target_chat = ch2
             elif office == '0':
-                if plan_name.startswith('2'):
+                if plan_str.startswith('2'):
                     target_chat = ch2
-                elif plan_name.startswith('1'):
+                elif plan_str.startswith('1'):
                     target_chat = ch1
                 else:
-                    await self.client.send_message(ch1, msg_text, parse_mode='html')
+                    if ch1 is not None:
+                        await self.client.send_message(ch1, msg_text, parse_mode='html')
                     target_chat = ch2
 
-            # Отправка
-            await self.client.send_message(target_chat, msg_text, parse_mode='html')
-            
+            if target_chat is not None:
+                await self.client.send_message(target_chat, msg_text, parse_mode='html')
+
         except Exception as e:
             logger.error(f"[Bot_WS] Ошибка отправки сообщения в группу: {e}")
             
