@@ -64,6 +64,7 @@ class TelegramBot:
         
         self._last_msg_date = None  # Хранит дату последнего отправленного сообщения
         self._failures = 0
+        self._force_push_requested = False
 
         # Пути Xray
         curr_dir = os.path.dirname(os.path.abspath(__file__))
@@ -75,17 +76,22 @@ class TelegramBot:
         """Метод-приемник данных из GUI."""
         self._current_on_treatment = patient_name if patient_name else "свободно"
 
-    def set_shift_end(self, time_str):
+    def set_shift_end(self, time_str, force_update: bool = False):
         """Устанавливает время окончания смены."""
-        self._current_shift_end = time_str if time_str else "—"
+        val = time_str if time_str else "—"
+        if self._current_shift_end != val:
+            self._current_shift_end = val
+            if force_update:
+                self._force_push_requested = True
 
     def set_completed_count(self, count):
         """Устанавливает количество отлеченных пациентов."""
         self._current_completed_count = count
 
     def trigger_force_update(self, force: bool = False):
-        """Для совместимости: в HTTP версии цикл и так крутится, доп. логика не нужна."""
-        pass
+        """Помечает необходимость внеочередной отправки в ближайшем тике цикла."""
+        if force:
+            self._force_push_requested = True
 
     def reset_daily_state(self):
         """Сбрасывает ID сообщений при смене суток."""
@@ -276,9 +282,11 @@ class TelegramBot:
 
                 current_on_treatment = self._current_on_treatment
                 current_completed_count = self._current_completed_count
-                
+                force_push = self._force_push_requested
+                self._force_push_requested = False
+
                 # 4. Условие отправки: 
-                if (first_run or current_text != last_text or 
+                if (first_run or force_push or current_text != last_text or 
                     current_on_treatment != last_on_treatment or 
                     current_completed_count != last_completed_count):
                     self._last_list_text = current_text

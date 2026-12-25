@@ -503,13 +503,18 @@ class TelegramBot:
                 except RuntimeError:
                     pass # Цикл событий уже остановлен, обновление не требуется
 
-    def set_shift_end(self, time_str):
+    def set_shift_end(self, time_str, force_update: bool = False):
         """Устанавливает время окончания смены для вывода в Telegram."""
-        # logger.debug(f"[Bot_WS] Установка времени окончания: {time_str}")
         if self._current_shift_end != time_str:
             self._current_shift_end = time_str
-            # Обновление сообщения теперь происходит только при смене пациента, 
-            # изменении списка или по таймеру (мягкая интеграция).
+            if force_update and self._enabled and self._loop and self._connection_state == "connected":
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self._update_cycle(force=True),
+                        self._loop
+                    )
+                except RuntimeError:
+                    pass
 
     def set_completed_count(self, count):
         """Устанавливает количество отлеченных пациентов."""

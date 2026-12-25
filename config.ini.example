@@ -10,6 +10,7 @@ port = ${DB_PORT}
 width = 1780
 height = 660
 title = TeragisPulse
+start_minimized = True
 
 [table_main]
 col_width = 115
@@ -69,6 +70,8 @@ total_display_rows = 21
 low_patients_threshold = 1
 # Среднее время на одного пациента в минутах (для расчета конца смены)
 avg_time_per_patient = 7
+# Порог простоя без пучков (в минутах) для фиксации фактического конца смены
+shift_idle_minutes = 30
 # Время по умолчанию для будильника
 alarm_default_time = 19:30
 
