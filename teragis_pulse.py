@@ -31,8 +31,12 @@ from pulse_service import (
     compute_exposure_summary,
     fetch_duplicate_bookings,
     fetch_main_table_data,
+    fetch_last_beam_time,
+    evaluate_shift_status,
+    save_table_dimensions_to_config,
     build_today_list_for_bot,
 )
+from win32_clipboard import copy_text_win32
 from dotenv import load_dotenv
 try:
     import pyperclip
@@ -114,6 +118,7 @@ class App(customtkinter.CTk):
         self.TOTAL_DISPLAY_ROWS = self.cfg.getint('logic', 'total_display_rows', fallback=21)
         self.LOW_PATIENTS_THRESHOLD = self.cfg.getint('logic', 'low_patients_threshold', fallback=1)
         self.AVG_TIME_PER_PATIENT = self.cfg.getint('logic', 'avg_time_per_patient', fallback=7)
+        self.SHIFT_IDLE_MINUTES = self.cfg.getint('logic', 'shift_idle_minutes', fallback=30)
         self.ALARM_DEFAULT_TIME = self.cfg.get('logic', 'alarm_default_time', fallback='20:30')
         
         # ЦВЕТА
@@ -198,13 +203,19 @@ class App(customtkinter.CTk):
         self.active_calendar_id = None
         self.known_ids_today = set()
         self.last_patient_id = None
+        self._last_beam_time = None
+        self._last_beam_check_at = None
+        self._last_activity_at = datetime.now()
+        self._last_shift_finished = False
+        self._table_settings_dialog = None
+        self._hover_coords = None
         
         # Менеджеры (прокси и будильник) создаются позже, после создания виджетов
 
         # 1. Загрузка конфигурации
         self.cfg = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
-        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.ini')
-        self.cfg.read(config_path, encoding='utf-8-sig')
+        self._config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.ini')
+        self.cfg.read(self._config_path, encoding='utf-8-sig')
 
         # Загружаем константы из конфига
         self._load_config_constants()
@@ -349,7 +360,9 @@ class App(customtkinter.CTk):
         # self._schedule_auto_reports() # Устарело, теперь управляется ReportManager
         
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
-        self.after(300, self.iconify)
+        self.bind("<F5>", lambda e: self.update_data(force=True))
+        if self.cfg.getboolean('window', 'start_minimized', fallback=True):
+            self.after(300, self.iconify)
         
         # Запускаем фоновое прослушивание базы для отправки уведомлений в группы 1РО и 2РО
         self.start_db_listener()
@@ -500,18 +513,15 @@ class App(customtkinter.CTk):
         settings_frame = customtkinter.CTkFrame(self)
         settings_frame.pack(side=tk.TOP, fill=tk.X, padx=10, pady=(10, 0))
 
-        # Место для вставки поля логов и кнопки логов
-
-        # Потом ВСЕ LEFT элементы
-        customtkinter.CTkLabel(settings_frame, text="Ширина:").pack(side=tk.LEFT, padx=5)
-        self.width_slider = customtkinter.CTkSlider(settings_frame, from_=80, to=200, command=self.update_col_width)
-        self.width_slider.set(self.col_width)
-        self.width_slider.pack(side=tk.LEFT, padx=5, pady=10)
-
-        customtkinter.CTkLabel(settings_frame, text="Высота:").pack(side=tk.LEFT, padx=5)
-        self.height_slider = customtkinter.CTkSlider(settings_frame, from_=30, to=60, command=self.update_row_height)
-        self.height_slider.set(self.row_height)
-        self.height_slider.pack(side=tk.LEFT, padx=5, pady=10)
+        self.table_settings_btn = customtkinter.CTkButton(
+            settings_frame,
+            text="⚙ Размеры",
+            width=95,
+            fg_color="#444",
+            hover_color="#666",
+            command=self._open_table_settings_dialog
+        )
+        self.table_settings_btn.pack(side=tk.LEFT, padx=(10, 10), pady=8)
 
         self.sound_switch = customtkinter.CTkSwitch(
             settings_frame,
@@ -520,7 +530,7 @@ class App(customtkinter.CTk):
             font=("Arial", 12)
         )
         self.sound_switch.deselect()
-        self.sound_switch.pack(side=tk.LEFT, padx=20)
+        self.sound_switch.pack(side=tk.LEFT, padx=12)
 
         # ЧАСЫ / БУДИЛЬНИК
         self.clock_label = customtkinter.CTkLabel(
@@ -571,14 +581,24 @@ class App(customtkinter.CTk):
         )
         self.translit_toggle_btn.pack(side=tk.LEFT, padx=(0, 10))
 
-        # ИНДИКАТОР СТАТУСА БАЗЫ ДАННЫХ
+        # ИНДИКАТОР СТАТУСА БАЗЫ ДАННЫХ И КНОПКА ОБНОВЛЕНИЯ
         self.db_status_label = customtkinter.CTkLabel(
             settings_frame,
             text="DB: OK",
             font=("Arial", 12),
             text_color="#4CAF50"
         )
-        self.db_status_label.pack(side=tk.LEFT, padx=(10, 10))
+        self.db_status_label.pack(side=tk.LEFT, padx=(10, 4))
+
+        self.refresh_btn = customtkinter.CTkButton(
+            settings_frame,
+            text="↻",
+            width=32,
+            fg_color="#444",
+            hover_color="#666",
+            command=lambda: self.update_data(force=True)
+        )
+        self.refresh_btn.pack(side=tk.LEFT, padx=(0, 10))
 
         # ПРЕДПОЛАГАЕМОЕ ВРЕМЯ ЗАВЕРШЕНИЯ (Задача 13)
         self.shift_end_label = customtkinter.CTkLabel(
@@ -589,6 +609,50 @@ class App(customtkinter.CTk):
         self.shift_end_label.pack(side=tk.LEFT, padx=(10, 5))
 
         self._attach_log_handler()
+
+    def _open_table_settings_dialog(self):
+        """Открывает компактное окно настройки размеров ячеек таблицы."""
+        if self._table_settings_dialog is not None:
+            try:
+                if self._table_settings_dialog.winfo_exists():
+                    self._table_settings_dialog.lift()
+                    self._table_settings_dialog.focus_force()
+                    return
+            except Exception:
+                self._table_settings_dialog = None
+
+        dlg = customtkinter.CTkToplevel(self)
+        self._table_settings_dialog = dlg
+        dlg.title("Размеры таблицы")
+        self.center_window(dlg, 300, 170)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.lift()
+        dlg.focus_force()
+
+        w_label = customtkinter.CTkLabel(dlg, text=f"Ширина колонок: {self.col_width} px")
+        w_label.pack(pady=(12, 2))
+        w_slider = customtkinter.CTkSlider(
+            dlg, from_=80, to=200,
+            command=lambda v: (w_label.configure(text=f"Ширина колонок: {int(v)} px"), self.update_col_width(v))
+        )
+        w_slider.set(self.col_width)
+        w_slider.pack(padx=20, pady=(0, 8), fill=tk.X)
+
+        h_label = customtkinter.CTkLabel(dlg, text=f"Высота строк: {self.row_height} px")
+        h_label.pack(pady=(4, 2))
+        h_slider = customtkinter.CTkSlider(
+            dlg, from_=30, to=60,
+            command=lambda v: (h_label.configure(text=f"Высота строк: {int(v)} px"), self.update_row_height(v))
+        )
+        h_slider.set(self.row_height)
+        h_slider.pack(padx=20, pady=(0, 12), fill=tk.X)
+
+        def on_close():
+            self._table_settings_dialog = None
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", on_close)
 
     def _ui_call(self, func, *args, **kwargs):
         """Безопасно выполняет обновление GUI в основном потоке Tkinter."""
@@ -625,6 +689,10 @@ class App(customtkinter.CTk):
 
         class GuiLogHandler(logging.Handler):
             def emit(self, record):
+                raw_msg = record.getMessage()
+                # Не дублируем в шапке штатную смену пациента — она уже показана на главном табло
+                if record.levelno == logging.INFO and "[TPulse] На аппарате:" in raw_msg:
+                    return
                 msg = self.format(record)
                 level = record.levelno
                 color = "#FF4444" if level >= logging.ERROR else (
@@ -747,13 +815,16 @@ class App(customtkinter.CTk):
     # ЧАСЫ И БУДИЛЬНИК
 
     def _schedule_slider_refresh(self):
-        """Дебаунс перерисовки при движении ползунков размеров таблицы."""
+        """Дебаунс перерисовки и сохранения размеров таблицы при движении ползунков."""
         if self._slider_after_id is not None:
             try:
                 self.after_cancel(self._slider_after_id)
             except Exception:
                 pass
-        self._slider_after_id = self.after(120, lambda: self.update_data(force=True))
+        def _apply_and_save():
+            self.update_data(force=True)
+            save_table_dimensions_to_config(self._config_path, self.col_width, self.row_height)
+        self._slider_after_id = self.after(150, _apply_and_save)
 
     def update_col_width(self, value):
         self.col_width = int(value)
@@ -771,7 +842,44 @@ class App(customtkinter.CTk):
         self.canvas = tk.Canvas(self.canvas_container, bg="#2E2E2E", highlightthickness=0)
         self.canvas.pack(side=tk.LEFT, fill=tk.NONE, expand=False)
         
-        self.canvas.bind("<Double-1>", self.on_canvas_click) 
+        self.canvas.bind("<Double-1>", self.on_canvas_click)
+        self.canvas.bind("<Motion>", self._on_canvas_motion)
+        self.canvas.bind("<Leave>", self._on_canvas_leave)
+
+    def _on_canvas_motion(self, event):
+        """Подсвечивает кликабельную ячейку и меняет курсор на hand2 при наведении."""
+        canvas_x = self.canvas.canvasx(event.x)
+        canvas_y = self.canvas.canvasy(event.y)
+        pad = self.padding
+
+        if canvas_x < pad or canvas_y < pad + self.row_height:
+            self._on_canvas_leave()
+            return
+
+        col_idx = int((canvas_x - pad) // self.col_width)
+        row_idx = int((canvas_y - pad - self.row_height) // self.row_height)
+
+        if 0 <= row_idx < len(self.current_data) and 1 <= col_idx < 13:
+            coords = (row_idx, col_idx)
+            if self._hover_coords != coords:
+                self._hover_coords = coords
+                self.canvas.delete("hover_highlight")
+                x = pad + col_idx * self.col_width
+                y = pad + (row_idx + 1) * self.row_height
+                self.canvas.create_rectangle(
+                    x + 1, y + 1, x + self.col_width - 1, y + self.row_height - 1,
+                    outline="#222222", width=2, tags="hover_highlight"
+                )
+            self.canvas.configure(cursor="hand2")
+        else:
+            self._on_canvas_leave()
+
+    def _on_canvas_leave(self, event=None):
+        """Убирает подсветку и восстанавливает курсор при уходе мыши с таблицы."""
+        if self._hover_coords is not None:
+            self._hover_coords = None
+            self.canvas.delete("hover_highlight")
+        self.canvas.configure(cursor="")
 
     def calculate_required_width(self):
         num_columns = 13
@@ -843,6 +951,7 @@ class App(customtkinter.CTk):
     def draw_table(self, data):
         """Отрисовка главной таблицы с данными и выделением текущей даты рамкой."""
         self.canvas.delete("all")
+        self._hover_coords = None
         self.current_data = data
         
         cw, rh = self.col_width, self.row_height
@@ -1186,9 +1295,14 @@ class App(customtkinter.CTk):
                 self.low_patients_notified = False
                 self.last_notified_date = today_date
                 
-                # Сброс счетчиков для нового дня
+                # Сброс счетчиков и отметок активности для нового дня
                 self.last_completed_count = 0
                 self.last_remaining_count = 0
+                self._last_beam_time = None
+                self._last_beam_check_at = None
+                self._last_activity_at = now
+                self._last_shift_finished = False
+                self._last_tg_shift_end = ""
                 
                 # Сообщаем боту, что наступил новый день (потокобезопасно с очисткой файлов состояния)
                 if hasattr(self, 'tg_bot') and self.tg_bot:
@@ -1268,6 +1382,7 @@ class App(customtkinter.CTk):
 
                 self.last_patient_id = current_patient_id
                 self.last_patient_name = new_patient_str
+                self._last_activity_at = now
                 
                 # ОТПРАВКА СТАТУСА БОТУ
                 if hasattr(self, 'tg_bot') and self.tg_bot and self.tg_bot._enabled:
@@ -1313,11 +1428,12 @@ class App(customtkinter.CTk):
 
                 # ПРОВЕРЯЕМ ИЗМЕНЕНИЕ СПИСКА (для Telegram)
                 if remaining_count != self.last_remaining_count:
+                    self._last_activity_at = now
+                    self.last_remaining_count = remaining_count
                     if hasattr(self, 'tg_bot') and self.tg_bot._enabled:
                         bot_state = getattr(self.tg_bot, '_connection_state', None)
                         if bot_state == "connected":
                             self.tg_bot.trigger_force_update()
-                            self.last_remaining_count = remaining_count
 
                 # Звуковое уведомление об окончании пациентов
                 if remaining_count > self.LOW_PATIENTS_THRESHOLD:
@@ -1334,6 +1450,7 @@ class App(customtkinter.CTk):
 
             # 1.1 ОБРАБОТКА РЕЗУЛЬТАТОВ ВЫПОЛНЕННЫХ
             completed_count = 0
+            completed_changed = False
             if completed_res and isinstance(completed_res, list):
                 completed_count = int(completed_res[0][0])
                 
@@ -1343,23 +1460,54 @@ class App(customtkinter.CTk):
                         if hasattr(self.tg_bot, 'set_completed_count'):
                             self.tg_bot.set_completed_count(completed_count)
                 
-                if completed_count != self.last_completed_count:
+                completed_changed = (completed_count != self.last_completed_count)
+                if completed_changed:
+                    self._last_activity_at = now
+                    self.last_completed_count = completed_count
                     if hasattr(self, 'tg_bot') and self.tg_bot._enabled:
                         if hasattr(self.tg_bot, 'set_completed_count'):
                             self.tg_bot.set_completed_count(completed_count)
-                        self.last_completed_count = completed_count
 
-            # 1.2 РАСЧЕТ ВРЕМЕНИ ЗАВЕРШЕНИЯ СМЕНЫ (Задача 13)
+            # 1.2 РАСЧЕТ ВРЕМЕНИ ЗАВЕРШЕНИЯ СМЕНЫ (по фактическим пучкам tfraction_part.insert_tms и прогнозу)
             try:
+                need_beam_poll = (
+                    self._last_beam_check_at is None
+                    or completed_changed
+                    or (now - self._last_beam_check_at).total_seconds() >= 60
+                )
+                if need_beam_poll:
+                    try:
+                        beam_dt = fetch_last_beam_time(today_date, execute_query)
+                        if beam_dt is not None:
+                            self._last_beam_time = beam_dt
+                        self._last_beam_check_at = now
+                    except DatabaseError:
+                        pass
+
                 raw_exp = exp_res[0][0] if exp_res and exp_res[0] else None
-                finish_str = compute_shift_end(raw_exp, remaining_count, self.AVG_TIME_PER_PATIENT)
-                self._ui_call(self.shift_end_label.configure, text=f"🏁 Конец в: {finish_str}")
+                shift_info = evaluate_shift_status(
+                    raw_exp=raw_exp,
+                    remaining_count=remaining_count,
+                    completed_count=completed_count,
+                    avg_time_per_patient=self.AVG_TIME_PER_PATIENT,
+                    last_beam_time=self._last_beam_time,
+                    last_activity_time=self._last_activity_at,
+                    idle_threshold_minutes=self.SHIFT_IDLE_MINUTES,
+                    now=now,
+                )
+                self._ui_call(self.shift_end_label.configure, text=shift_info['gui_text'])
+
+                was_finished = self._last_shift_finished
+                now_finished = shift_info['is_finished']
+                self._last_shift_finished = now_finished
 
                 if hasattr(self, 'tg_bot') and self.tg_bot and self.tg_bot._enabled:
                     if hasattr(self.tg_bot, 'set_shift_end'):
-                        if finish_str != getattr(self, '_last_tg_shift_end', ''):
-                            self.tg_bot.set_shift_end(finish_str)
-                            self._last_tg_shift_end = finish_str
+                        bot_shift_text = shift_info['bot_text']
+                        if bot_shift_text != getattr(self, '_last_tg_shift_end', ''):
+                            force_push = (now_finished != was_finished)
+                            self.tg_bot.set_shift_end(bot_shift_text, force_update=force_push)
+                            self._last_tg_shift_end = bot_shift_text
             except Exception as e:
                 logger.debug(f"[TPulse] Ошибка расчета времени окончания: {e}")
                 self._ui_call(self.shift_end_label.configure, text="🏁 Конец в: --:--")
@@ -1864,17 +2012,23 @@ class App(customtkinter.CTk):
         
         text_to_copy = header + body + footer
         
-        # 4. Копирование в буфер
+        # 4. Атомарное копирование в буфер
+        self._copy_text_atomically(text_to_copy)
+        # logger.info("[TPulse] Список пациентов скопирован в буфер обмена") 
+
+    def _copy_text_atomically(self, text_str: str) -> None:
+        """Копирует текст в буфер через Win32 API (с CF_LOCALE ru-RU), с fallback на pyperclip/Tkinter."""
+        if copy_text_win32(text_str):
+            return
         if pyperclip is not None:
             try:
-                pyperclip.copy(text_to_copy)
+                pyperclip.copy(text_str)
+                return
             except Exception as e:
-                logger.debug(f"[Clipboard] pyperclip error (full list): {e}")
-
+                logger.debug(f"[Clipboard] pyperclip error: {e}")
         self.clipboard_clear()
-        self.clipboard_append(text_to_copy)
+        self.clipboard_append(text_str)
         self.update()
-        # logger.info("[TPulse] Список пациентов скопирован в буфер обмена") 
 
     def show_comment_popup(self, text):
         """Показ полного текста комментария в отдельном окне."""
@@ -2123,17 +2277,8 @@ class App(customtkinter.CTk):
             else:
                 hint_msg = "Фамилия скопирована"
 
-            # Копирование через pyperclip (наиболее надежный кроссплатформенный способ)
-            if pyperclip is not None:
-                try:
-                    pyperclip.copy(text_str)
-                except Exception as e:
-                    logger.debug(f"[Clipboard] pyperclip error: {e}")
-
-            # Дублируем через встроенный метод Tkinter для максимальной совместимости с VNC
-            self.clipboard_clear()
-            self.clipboard_append(text_str)
-            self.update()
+            # Атомарное копирование через Win32 API (одно событие для TightVNC с CF_LOCALE=ru-RU)
+            self._copy_text_atomically(text_str)
 
             self._show_temp_hint(hint_msg, event.x_root, event.y_root)
         except Exception as e:
