@@ -153,6 +153,22 @@ class TestBots(unittest.TestCase):
         self.assertIsNotNone(bot._last_msg_date)
         self.assertEqual(bot._failures, 0)
 
+        bot.set_shift_end("18:12 (завершена)", force_update=True)
+        self.assertTrue(bot._force_push_requested)
+
+    def test_ws_set_shift_end_force_update(self):
+        cfg = configparser.ConfigParser()
+        bot = tg_bot_ws.TelegramBot(cfg)
+        bot._enabled = True
+        bot._loop = MagicMock()
+        bot._connection_state = "connected"
+        with patch("asyncio.run_coroutine_threadsafe") as rct_mock, patch.object(
+            bot, "_update_cycle", new=MagicMock(return_value="coro")
+        ) as upd_mock:
+            bot.set_shift_end("18:12 (завершена)", force_update=True)
+        upd_mock.assert_called_once_with(force=True)
+        rct_mock.assert_called_once()
+
     def test_managers_translit_alarm_proxy(self):
         tm = translit_manager.TranslitManager()
         self.assertTrue(tm._is_translit_needed("Petrov"))

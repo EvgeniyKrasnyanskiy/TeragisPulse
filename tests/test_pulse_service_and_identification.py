@@ -1,7 +1,9 @@
 import os
 import sys
+import tempfile
 import unittest
 from datetime import date, datetime
+from unittest.mock import MagicMock, patch
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _VENV_SITE = os.path.join(_ROOT, "venv", "Lib", "site-packages")
@@ -13,6 +15,7 @@ import identification
 import pulse_service
 import teragis_pulse
 import utils
+import win32_clipboard
 
 
 class TestIdentificationAndUtils(unittest.TestCase):
@@ -114,6 +117,96 @@ class TestPulseServiceAndImportSafety(unittest.TestCase):
         sql_main, params_main = calls[1]
         self.assertEqual(len(params_main), 22)
         self.assertEqual(sql_main.count("%s"), len(params_main))
+
+    def test_fetch_last_beam_time_and_evaluate_shift_status(self):
+        beam_dt = datetime(2026, 12, 25, 18, 12, 0)
+        got = pulse_service.fetch_last_beam_time(
+            date(2026, 12, 25),
+            execute_query_fn=lambda sql, params: [(beam_dt,)],
+        )
+        self.assertEqual(got, beam_dt)
+
+        # Active shift: 5 minutes since last beam -> forecast mode
+        active = pulse_service.evaluate_shift_status(
+            raw_exp=600,
+            remaining_count=2,
+            completed_count=10,
+            avg_time_per_patient=7,
+            last_beam_time=beam_dt,
+            idle_threshold_minutes=30,
+            now=datetime(2026, 12, 25, 18, 17, 0),
+        )
+        self.assertFalse(active["is_finished"])
+        self.assertEqual(active["bot_text"], "18:32")
+
+        # Idle 35 min despite remaining_count > 0 -> finished at last beam time
+        finished = pulse_service.evaluate_shift_status(
+            raw_exp=600,
+            remaining_count=3,
+            completed_count=10,
+            avg_time_per_patient=7,
+            last_beam_time=beam_dt,
+            idle_threshold_minutes=30,
+            now=datetime(2026, 12, 25, 18, 47, 0),
+        )
+        self.assertTrue(finished["is_finished"])
+        self.assertEqual(finished["ended_at_str"], "18:12")
+        self.assertIn("18:12", finished["bot_text"])
+        self.assertIn("35 мин", finished["bot_text"])
+
+    def test_save_table_dimensions_preserves_comments_and_placeholders(self):
+        sample_cfg = (
+            "[postgresql]\n"
+            "# DB settings\n"
+            "host = ${DB_HOST}\n\n"
+            "[table_main]\n"
+            "col_width = 115\n"
+            "row_height = 30\n"
+            "cell_font_size = 18\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.ini")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(sample_cfg)
+
+            ok = pulse_service.save_table_dimensions_to_config(cfg_path, 145, 42)
+            self.assertTrue(ok)
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                updated = f.read()
+
+        self.assertIn("# DB settings", updated)
+        self.assertIn("host = ${DB_HOST}", updated)
+        self.assertIn("col_width = 145", updated)
+        self.assertIn("row_height = 42", updated)
+        self.assertIn("cell_font_size = 18", updated)
+
+    def test_win32_clipboard_sets_unicode_cp1251_and_locale(self):
+        fake_user32 = MagicMock()
+        fake_kernel32 = MagicMock()
+        fake_user32.OpenClipboard.return_value = 1
+        fake_user32.EmptyClipboard.return_value = 1
+        fake_user32.SetClipboardData.side_effect = [101, 102, 103]
+        fake_kernel32.GlobalAlloc.side_effect = [201, 202, 203]
+        fake_kernel32.GlobalLock.side_effect = [1, 1, 1]
+
+        fake_windll = MagicMock()
+        fake_windll.user32 = fake_user32
+        fake_windll.kernel32 = fake_kernel32
+
+        with patch("os.name", "nt"), patch("ctypes.windll", fake_windll, create=True), patch(
+            "ctypes.memmove"
+        ) as memmove_mock:
+            ok = win32_clipboard.copy_text_win32("ЖДАНОВА")
+
+        self.assertTrue(ok)
+        fake_user32.OpenClipboard.assert_called_once()
+        fake_user32.EmptyClipboard.assert_called_once()
+        fake_user32.CloseClipboard.assert_called_once()
+        formats = [call.args[0] for call in fake_user32.SetClipboardData.call_args_list]
+        self.assertEqual(formats, [win32_clipboard.CF_UNICODETEXT, win32_clipboard.CF_TEXT, win32_clipboard.CF_LOCALE])
+        copied_payloads = [call.args[1] for call in memmove_mock.call_args_list]
+        self.assertEqual(copied_payloads[0], "ЖДАНОВА".encode("utf-16-le") + b"\x00\x00")
+        self.assertEqual(copied_payloads[1], "ЖДАНОВА".encode("cp1251") + b"\x00")
 
 
 if __name__ == "__main__":
