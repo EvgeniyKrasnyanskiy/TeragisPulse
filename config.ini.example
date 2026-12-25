@@ -99,5 +99,3 @@ use_ws = True
 # Если не используется WebSocket, параметры ниже
 interval_minutes = 0
 interval_seconds = 5
-max_hours = 0
-no_change_minutes = 30
