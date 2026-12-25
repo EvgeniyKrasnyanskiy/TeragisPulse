@@ -60,7 +60,9 @@ def ensure_single_instance():
             os.remove(lock_file)
     except OSError:
         # Если удалить не удалось — значит, файл открыт другой копией программы
-        print("Система: TeragisPulse уже запущен. Выход...")
+        logger.warning("Система: TeragisPulse уже запущен. Выход...")
+        if sys.stdout is not None:
+            print("Система: TeragisPulse уже запущен. Выход...")
         sys.exit(0)
 
     # Открываем файл и держим его открытым до конца работы скрипта
@@ -868,7 +870,7 @@ class App(customtkinter.CTk):
                 y = pad + (row_idx + 1) * self.row_height
                 self.canvas.create_rectangle(
                     x + 1, y + 1, x + self.col_width - 1, y + self.row_height - 1,
-                    outline="#222222", width=2, tags="hover_highlight"
+                    outline="#222222", width=2, tags="hover_highlight", state="disabled"
                 )
             self.canvas.configure(cursor="hand2")
         else:
@@ -1790,11 +1792,67 @@ class App(customtkinter.CTk):
         v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.canvas_clients.configure(yscrollcommand=v_scroll.set)
         
-        # Вызов отрисовки таблицы (оставляем ваш текущий метод без изменений)
+        # Вызов отрисовки таблицы
+        self._client_hover_coords = None
+        self.canvas_clients.bind("<Motion>", self._on_client_canvas_motion)
+        self.canvas_clients.bind("<Leave>", self._on_client_canvas_leave)
         self.draw_client_table(data, bg_color, new_patient_dict, last_fraction_dict,
                                first_series_by_patient)
         
         self._bind_mousewheel_scroll(self.canvas_clients, self.canvas_clients)
+
+    def _on_client_canvas_motion(self, event):
+        """Подсвечивает строку и ячейку в окне клиентов и включает курсор hand2."""
+        layout = getattr(self, "_client_table_layout", None)
+        if not layout:
+            return
+        col_widths, rh, num_rows, total_width = layout
+        canvas_x = self.canvas_clients.canvasx(event.x)
+        canvas_y = self.canvas_clients.canvasy(event.y)
+
+        if canvas_x < 5 or canvas_x >= 5 + total_width or canvas_y < 5 + rh or canvas_y >= 5 + (num_rows + 1) * rh:
+            self._on_client_canvas_leave()
+            return
+
+        r_idx = int((canvas_y - 5 - rh) // rh)
+        c_idx = None
+        cell_x = 5
+        x_cursor = 5
+        for idx, width in enumerate(col_widths):
+            if x_cursor <= canvas_x < x_cursor + width:
+                c_idx = idx
+                cell_x = x_cursor
+                cell_w = width
+                break
+            x_cursor += width
+
+        if c_idx is None or not (0 <= r_idx < num_rows):
+            self._on_client_canvas_leave()
+            return
+
+        coords = (r_idx, c_idx)
+        if self._client_hover_coords != coords:
+            self._client_hover_coords = coords
+            self.canvas_clients.delete("client_hover")
+            row_y = 5 + (r_idx + 1) * rh
+            self.canvas_clients.create_rectangle(
+                5 + 1, row_y + 1, 5 + total_width - 1, row_y + rh - 1,
+                outline="#555555", width=1, tags="client_hover", state="disabled"
+            )
+            self.canvas_clients.create_rectangle(
+                cell_x + 1, row_y + 1, cell_x + cell_w - 1, row_y + rh - 1,
+                outline="#1F538D", width=2, tags="client_hover", state="disabled"
+            )
+        self.canvas_clients.configure(cursor="hand2")
+
+    def _on_client_canvas_leave(self, event=None):
+        """Убирает подсветку в окне клиентов при уходе мыши."""
+        if getattr(self, "_client_hover_coords", None) is not None:
+            self._client_hover_coords = None
+            if hasattr(self, "canvas_clients") and self.canvas_clients.winfo_exists():
+                self.canvas_clients.delete("client_hover")
+        if hasattr(self, "canvas_clients") and self.canvas_clients.winfo_exists():
+            self.canvas_clients.configure(cursor="")
 
     def draw_client_table(self, data, parent_bg_color, new_patient_dict=None,
                           last_fraction_dict=None, first_series_by_patient=None):
@@ -1807,6 +1865,7 @@ class App(customtkinter.CTk):
             first_series_by_patient = {}
 
         self.canvas_clients.delete("all")
+        self._client_hover_coords = None
         cw, rh = self.client_col_width, self.client_row_height
         font_head = ("Helvetica", self.client_header_font_size, "bold")
         font_cell = ("Helvetica", self.client_cell_font_size)
@@ -1814,6 +1873,7 @@ class App(customtkinter.CTk):
         cols = ["Фамилия", "Имя", "Серия", "Статус", "Коммент"]
         col_widths = [cw - 50, cw + 40, cw - 40, cw - 100, cw * 2] 
         total_width = sum(col_widths)
+        self._client_table_layout = (col_widths, rh, len(data), total_width)
         
         # Подсчёт дублирующихся пациентов
         patient_ids_list = [row[6] for row in data]
@@ -2173,6 +2233,16 @@ class App(customtkinter.CTk):
         if isinstance(data, list):
             running_doses, has_multiple_series = compute_running_doses(data)
 
+            def _is_inside_row(widget, target_row):
+                cur = widget
+                for _ in range(4):
+                    if cur is target_row:
+                        return True
+                    cur = getattr(cur, "master", None)
+                    if cur is None:
+                        break
+                return False
+
             for r, row in enumerate(data):
                 clr = "white"
 
@@ -2231,21 +2301,34 @@ class App(customtkinter.CTk):
                     str(row[4]) if row[4] else "",
                     str(row[5]) if row[5] else "",
                 ]
- 
-                # Отрисовка ячеек строки
+
+                row_frame = customtkinter.CTkFrame(frame, fg_color="transparent", corner_radius=4)
+                row_frame.grid(row=r+1, column=0, columnspan=len(headers), sticky="ew", pady=1)
+
+                def _on_row_enter(e, rf=row_frame):
+                    rf.configure(fg_color="#3B3B3B")
+
+                def _on_row_leave(e, rf=row_frame):
+                    under = rf.winfo_containing(e.x_root, e.y_root)
+                    if not _is_inside_row(under, rf):
+                        rf.configure(fg_color="transparent")
+
+                row_frame.bind("<Enter>", _on_row_enter)
+                row_frame.bind("<Leave>", _on_row_leave)
+
+                # Отрисовка ячеек строки с подсветкой всей строки при наведении
                 for c, txt in enumerate(display_vals):
-                    if c == 3:
-                        fg = clr
-                    else:
-                        fg = "white"
- 
-                    customtkinter.CTkLabel(
-                        frame,
+                    fg = clr if c == 3 else "white"
+                    cell_lbl = customtkinter.CTkLabel(
+                        row_frame,
                         text=txt,
                         text_color=fg,
                         width=col_widths[c],
                         anchor="w"
-                    ).grid(row=r+1, column=c, padx=5, sticky="w")
+                    )
+                    cell_lbl.grid(row=0, column=c, padx=5, sticky="w")
+                    cell_lbl.bind("<Enter>", _on_row_enter)
+                    cell_lbl.bind("<Leave>", _on_row_leave)
  
         self._bind_mousewheel_scroll(frame, frame)
 
@@ -2360,6 +2443,12 @@ class App(customtkinter.CTk):
             os._exit(0)
 
 def main():
+    # Защита от None в sys.stdout/sys.stderr при запуске через pythonw.exe без консоли
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
     ensure_single_instance()
     try:
         app = App()
