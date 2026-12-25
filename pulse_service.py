@@ -5,6 +5,8 @@ pulse_service.py — чистая бизнес-логика, форматиро�
 
 from datetime import datetime, date, timedelta
 import logging
+import os
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from database import execute_query, DatabaseError
@@ -124,6 +126,161 @@ def compute_exposure_summary(
         operator_info = f"  (с укладкой ~{op_h:02d}:{op_m:02d})"
 
     return f"Сумма времени: {h:02d}:{m:02d}{operator_info}"
+
+
+def fetch_last_beam_time(
+    target_date: date,
+    execute_query_fn: Callable = execute_query,
+) -> Optional[datetime]:
+    """
+    Возвращает точное время последнего фактического отпуска лечебного пучка на аппарате
+    из таблицы tfraction_part (не зависит от зависших статусов в tcalendar).
+    """
+    day_start = datetime.combine(target_date, datetime.min.time())
+    day_end = day_start + timedelta(days=1)
+    query = '''
+        SELECT MAX(tfp.insert_tms)
+        FROM tfraction_part tfp
+        JOIN tfraction tf ON tfp.fraction_id = tf.fraction_id
+        WHERE tf.fraction_type_id = 1
+          AND tfp.insert_tms >= %s
+          AND tfp.insert_tms < %s;
+    '''
+    res = execute_query_fn(query, (day_start, day_end))
+    if isinstance(res, list) and res and res[0] and res[0][0] is not None:
+        val = res[0][0]
+        if isinstance(val, datetime):
+            return val
+        if isinstance(val, str):
+            for fmt in ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S'):
+                try:
+                    return datetime.strptime(val, fmt)
+                except ValueError:
+                    continue
+    return None
+
+
+def evaluate_shift_status(
+    raw_exp: Optional[float],
+    remaining_count: int,
+    completed_count: int,
+    avg_time_per_patient: int,
+    last_beam_time: Optional[datetime],
+    last_activity_time: Optional[datetime] = None,
+    idle_threshold_minutes: int = 30,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Оценивает статус окончания смены:
+    - Если сегодня уже были отлеченные пациенты и реальных пучков (либо активности)
+      не было >= idle_threshold_minutes минут, смена считается завершенной с фиксацией времени
+      последнего пучка.
+    - Иначе возвращает прогноз окончания по оставшимся запланированным пациентам.
+    """
+    curr_now = now or datetime.now()
+    forecast_str = compute_shift_end(raw_exp, remaining_count, avg_time_per_patient, now=curr_now)
+
+    last_time = last_beam_time or last_activity_time
+    idle_minutes = 0
+    ended_at_str = "--:--"
+    is_finished = False
+
+    if last_time is not None:
+        idle_minutes = max(0, int((curr_now - last_time).total_seconds() // 60))
+        ended_at_str = last_time.strftime("%H:%M")
+        threshold = max(1, int(idle_threshold_minutes))
+        if completed_count > 0 and idle_minutes >= threshold:
+            is_finished = True
+
+    if is_finished:
+        gui_text = f"🏁 Конец в: {ended_at_str} (простой {idle_minutes}м)"
+        bot_text = f"{ended_at_str} (завершена, нет пучков {idle_minutes} мин)"
+    else:
+        gui_text = f"🏁 Конец в: {forecast_str}"
+        bot_text = forecast_str
+
+    return {
+        "is_finished": is_finished,
+        "forecast_str": forecast_str,
+        "ended_at_str": ended_at_str,
+        "idle_minutes": idle_minutes,
+        "gui_text": gui_text,
+        "bot_text": bot_text,
+    }
+
+
+def save_table_dimensions_to_config(config_path: str, col_width: int, row_height: int) -> bool:
+    """
+    Точечно обновляет col_width и row_height в секции [table_main] файла config.ini,
+    сохраняя комментарии и шаблоны вроде ${DB_HOST} нетронутыми.
+    """
+    try:
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8-sig") as f:
+                content = f.read()
+        else:
+            content = ""
+
+        lines = content.splitlines(keepends=True)
+        out_lines = []
+        in_section = False
+        found_section = False
+        updated_col = False
+        updated_row = False
+
+        section_re = re.compile(r'^\s*\[([^\]]+)\]\s*$')
+        col_re = re.compile(r'^(\s*col_width\s*=).*$', re.IGNORECASE)
+        row_re = re.compile(r'^(\s*row_height\s*=).*$', re.IGNORECASE)
+
+        for line in lines:
+            sec_m = section_re.match(line.rstrip('\r\n'))
+            if sec_m:
+                if in_section:
+                    if not updated_col:
+                        out_lines.append(f"col_width = {int(col_width)}\n")
+                        updated_col = True
+                    if not updated_row:
+                        out_lines.append(f"row_height = {int(row_height)}\n")
+                        updated_row = True
+                in_section = (sec_m.group(1).strip().lower() == "table_main")
+                if in_section:
+                    found_section = True
+                out_lines.append(line)
+                continue
+
+            if in_section:
+                nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                if col_re.match(line.rstrip('\r\n')):
+                    out_lines.append(f"col_width = {int(col_width)}{nl}")
+                    updated_col = True
+                    continue
+                if row_re.match(line.rstrip('\r\n')):
+                    out_lines.append(f"row_height = {int(row_height)}{nl}")
+                    updated_row = True
+                    continue
+
+            out_lines.append(line)
+
+        if not found_section:
+            if out_lines and not out_lines[-1].endswith(("\n", "\r")):
+                out_lines.append("\n")
+            out_lines.append("[table_main]\n")
+            out_lines.append(f"col_width = {int(col_width)}\n")
+            out_lines.append(f"row_height = {int(row_height)}\n")
+        elif in_section:
+            if out_lines and not out_lines[-1].endswith(("\n", "\r")):
+                out_lines.append("\n")
+            if not updated_col:
+                out_lines.append(f"col_width = {int(col_width)}\n")
+            if not updated_row:
+                out_lines.append(f"row_height = {int(row_height)}\n")
+
+        with open(config_path, "w", encoding="utf-8") as f:
+            f.writelines(out_lines)
+        return True
+    except Exception as e:
+        logger.error(f"[TPulse] Ошибка сохранения размеров в config.ini: {e}")
+        return False
 
 
 def fetch_duplicate_bookings(
