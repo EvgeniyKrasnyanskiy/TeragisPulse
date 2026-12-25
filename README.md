@@ -42,6 +42,7 @@ python -m unittest discover -s tests -v
 ## Структура проекта
 - `teragis_pulse.py` — основной файл приложения (GUI на CustomTkinter).
 - `pulse_service.py` — чистая бизнес-логика, расчёты и SQL-выборки.
+- `win32_clipboard.py` — атомарная запись текста в буфер Windows (`CF_UNICODETEXT` + `CF_TEXT` cp1251 + `CF_LOCALE` ru-RU) для совместимости с TightVNC.
 - `database.py` — потокобезопасный пул соединений и работа с PostgreSQL.
 - `report_manager.py` — управление расписанием и фоновой логикой отчётов.
 - `reports.py` — генерация ежедневных и детальных CSV-отчётов.

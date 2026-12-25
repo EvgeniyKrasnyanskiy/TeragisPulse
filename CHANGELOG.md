@@ -5,8 +5,11 @@
 ## [Unreleased]
 
 ### Added
+- Модуль `win32_clipboard.py` для атомарной записи в буфер обмена Windows (`CF_UNICODETEXT`, `CF_TEXT` в `cp1251` и `CF_LOCALE = 0x0419` ru-RU) для корректной вставки кириллицы через TightVNC.
+- Определение фактического конца смены по времени последнего отпуска лечебного пучка (`tfraction_part.insert_tms`) в `pulse_service.py` (`fetch_last_beam_time`, `evaluate_shift_status`) с мгновенным обновлением статуса в Telegram и настройкой порога `shift_idle_minutes` в `config.ini`.
+- Кнопка ручного обновления `↻` (`F5`), компактное окно `⚙ Размеры` с сохранением `col_width`/`row_height` в `config.ini` (`save_table_dimensions_to_config`), опция `start_minimized`, курсор `hand2` и подсветка кликабельной ячейки при наведении.
 - Модуль `pulse_service.py` с чистой бизнес-логикой, расчётами (накопленная доза, время смены, экспозиция) и параметризованными SQL-выборками.
-- Набор модульных тестов в `tests/` (`unittest`, 24 теста без необходимости живого подключения к PostgreSQL/Telegram).
+- Набор модульных тестов в `tests/` (`unittest`, 28 тестов без необходимости живого подключения к PostgreSQL/Telegram).
 - Потокобезопасный сброс суточного состояния ботов `reset_daily_state()` и поддержка редактирования сообщений по ссылкам `t.me/...` в команде `/edit`.
 - Разбивка длинных HTML-сообщений на части (`_send_long_html`) в `tg_bot_ws_cmd.py`.
 
